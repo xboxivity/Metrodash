@@ -1,4 +1,4 @@
-# Metrodash 1.0
+# Metrodash 1.1
 
 A custom dashboard for the Xbox 360, written in C with the open-source [xsdk](https://github.com/xenosworks/xsdk)
 toolchain (no Microsoft XDK).

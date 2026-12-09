@@ -10,7 +10,7 @@ set_source_files_properties(stub_data.c PROPERTIES
 	COMPILE_DEFINITIONS "STUB_XEX_PATH=\"${CMAKE_CURRENT_BINARY_DIR}/stub.xex\""
 	OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/stub")
 
-add_executable(dash main.c ftp.c sfx.c font.c icons_data.c stb_impl.c iso2god.c zipiso.c fsx.c torrent.c tweb.c fileops.c qr.c
+add_executable(dash main.c ftp.c sfx.c font.c icons_data.c stb_impl.c iso2god.c discdlc.c zipiso.c fsx.c torrent.c tweb.c fileops.c qr.c
 	zlib/adler32.c zlib/crc32.c zlib/inflate.c zlib/inftrees.c zlib/inffast.c zlib/zutil.c
 	video.c player.c subs.c stub_data.c logging.c)
 add_dependencies(dash stub)

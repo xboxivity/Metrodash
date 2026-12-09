@@ -5,6 +5,7 @@
 
 #include "xsdk/kernel.h"
 #include "xsdk/plugin.h"
+#include "bt_opus.h"
 
 // Bluetooth over USB for the dashboard, stage 1: a plugin (docs/GUIDE.md, "Plugins") that hooks into the kernel's USB stack as
 // a class driver, claims the Bluetooth dongle the user chose in the dashboard's settings, and talks HCI to it: it reads the
@@ -42,7 +43,7 @@ static const char PAIR_PATH[] = FOLDER "bluetooth_pair.txt";
 static const char KEYS_PATH[] = FOLDER "bluetooth_keys.txt";
 // Its presence runs the probe of the input functions (reads, and one write of a word to itself), for getting controllers into games.
 static const char PROBE_PATH[] = FOLDER "bluetooth_probe.txt";
-// Its presence is "auto-connect": the plugin searches by itself, pairs with any controller it finds and makes it player 1.
+// Its presence is "auto-connect": the plugin searches by itself, pairs with any controller it finds.
 static const char AUTO_PATH[] = FOLDER "bluetooth_auto.txt";
 // Its presence has the plugin let every controller go, as a console turning off does: they turn off.
 static const char QUIET_PATH[] = FOLDER "bluetooth_quiet.txt";
@@ -70,6 +71,8 @@ static const char HEADPHONE_VOLUME_PATH[] = FOLDER "bluetooth_volume_headphones.
 // dashboard makes to have that read again.
 static const char LIGHTS_PATH[] = FOLDER "bluetooth_lights.txt";
 static const char RELIGHT_PATH[] = FOLDER "bluetooth_relight.txt";
+// A USB headset's volume, 0 to 10, as a DualSense's touchpad has set it.
+static const char HEADSET_VOLUME_PATH[] = FOLDER "bluetooth_volume_headset.txt";
 static const char DEBUG_PATH[] = FOLDER "bluetooth_debug.txt";
 
 enum {
@@ -574,7 +577,7 @@ enum {
 	OP_SET_EVENT_MASK = 0x0C01, OP_WRITE_SCAN_ENABLE = 0x0C1A, OP_WRITE_SSP_MODE = 0x0C56,
 	OP_WRITE_PAGE_SCAN_ACTIVITY = 0x081C, OP_WRITE_PAGE_SCAN_TYPE = 0x0C47,
 };
-enum { LINK_MAX = 4, KEY_MAX = 8, ACL_QUEUE = 8, ACL_PACKET = 128 };
+enum { LINK_MAX = 4, KEY_MAX = 8, ACL_QUEUE = 16, ACL_PACKET = 440 };
 enum { LK_FREE, LK_CONNECTING, LK_ACL, LK_AUTH, LK_ENCRYPT, LK_L2CAP, LK_CONNECTED };
 enum { CH_NONE, CH_CONN_SENT, CH_CONFIG, CH_OPEN };
 enum { PSM_SDP = 0x01, PSM_CONTROL = 0x11, PSM_INTERRUPT = 0x13 };
@@ -607,6 +610,10 @@ typedef struct {
 	uint8_t pad[9];
 	// A DualSense: 1 once known; whether its full reports (0x31) have begun; how many times the switch to them was asked.
 	uint8_t ds5, ds5_full, ds5_requests, ds5_lit;
+	// Whether its touchpad was clicked in the report before.
+	uint8_t pad_click;
+	// A DualSense with headphones in its jack (read from its full reports).
+	uint8_t headphones;
 } Link;
 static Link links[LINK_MAX];
 
@@ -618,7 +625,7 @@ typedef struct {
 	volatile uint8_t pad[LINK_MAX][9];
 	// What the dashboard asks of the motors, written by it: the strong (left) and the weak (right) one, 0 to 255, for each controller.
 	volatile uint8_t rumble[LINK_MAX][2];
-	// The controller that is player 1 (the link's index), or 0xFF: the one that connected last with auto-connect on.
+	// Not used any more (always 0xFF): kept so that what follows it stays where the dashboard looks.
 	volatile uint8_t primary;
 	// Set by the dashboard while its controller test is open: the PS button doesn't open the Guide then.
 	volatile uint8_t guide_block;
@@ -629,6 +636,15 @@ static volatile uint8_t usb_used[LINK_MAX];
 // Which slots are bound to the system as a controller (the Guide's), and as which user: set by the thread that binds them.
 static volatile uint8_t vpad_bound[LINK_MAX], vpad_user[LINK_MAX];
 static void usb_drop_if_twin(Link *l);
+
+// A DualSense's five lights below the touchpad show the player's number as a PlayStation does: one light for player 1, up to
+// four for player 4. The number is the one the system gave the controller when it was bound, not the plugin's slot.
+static uint8_t player_lights(uint32_t slot)
+{
+	static const uint8_t lights[4] = { 0x04, 0x0A, 0x15, 0x1B };
+	uint32_t player = vpad_bound[slot] ? vpad_user[slot] : slot;
+	return lights[player & 3];
+}
 
 // A slot that is bound to the system but has no controller (one that went off or was unplugged): the one with the lowest user, or -1.
 static int best_ghost_slot(void)
@@ -752,9 +768,8 @@ static void link_free(Link *l)
 	// A slot that the same pad has taken over by USB stays as it is.
 	if (!usb_used[l - links]) {
 		shared.connected[l - links] = 0;
-		if (shared.primary == (uint8_t)(l - links))
-			shared.primary = 0xFF;
 	}
+	l->headphones = 0;
 	l->stage = LK_FREE;
 }
 
@@ -770,9 +785,24 @@ static void drop_all_links(void)
 	scan_state = SCAN_IDLE;
 }
 
+// The address of the controller that the last failure is about, so that the dashboard can show it on that controller's row.
+static uint8_t failure_address[6];
+static volatile uint8_t failure_has;
+
+// A short reason (capital first letter, no full stop) for a controller: what the row of the list says at its right.
+static void fail_for(const uint8_t *address, const char *why)
+{
+	failure_has = 0;
+	for (uint32_t i = 0; i < 6; i++)
+		failure_address[i] = address[i];
+	BARRIER();
+	pair_failure = why;
+	failure_has = 1;
+}
+
 static void link_fail(Link *l, const char *why)
 {
-	pair_failure = why;
+	fail_for(l->address, why);
 	rec_push(REC_NOTE, why, 0, 0, NULL, 0);
 	link_free(l);
 }
@@ -784,6 +814,8 @@ typedef struct {
 } AclOut;
 static AclOut acl_queue[ACL_QUEUE];
 static volatile uint32_t acl_head, acl_tail, acl_out_busy;
+// The dongle's data buffers (Read Buffer Size): the size of a piece and how many, and how many hold a packet that has not gone yet.
+static volatile uint32_t acl_dongle_size, acl_dongle_count, acl_outstanding;
 
 static void acl_pump(void)
 {
@@ -794,6 +826,7 @@ static void acl_pump(void)
 	for (uint32_t i = 0; i < total; i++)
 		acl_out_buffer[i] = out->data[i];
 	acl_tail = (acl_tail + 1) % ACL_QUEUE;
+	acl_outstanding++;
 	bulk_out.saved_endpoint = bulk_out.endpoint;
 	bulk_out.callback = (void *)on_acl_out;
 	bulk_out.flags = 1;
@@ -902,8 +935,6 @@ static void channel_check_open(Link *l, uint32_t ch)
 	if (l->ch[0].state == CH_OPEN && l->ch[1].state == CH_OPEN) {
 		l->stage = LK_CONNECTED;
 		usb_drop_if_twin(l);
-		if (auto_flag)
-			shared.primary = (uint8_t)(l - links);
 		rec_push(REC_NOTE, "the controller is connected, link", (int32_t)(l - links), 0, NULL, 0);
 	}
 }
@@ -966,7 +997,7 @@ static void on_signal(Link *l, const uint8_t *s, uint32_t length)
 				send_config_request(l, (uint32_t)ch);
 			} else if (result != 1) {
 				l->ch[ch].state = CH_NONE;
-				pair_failure = "the controller refused a channel";
+				fail_for(l->address, "Channel refused");
 				rec_push(REC_NOTE, "a channel was refused, result", (int32_t)result, ch, NULL, 0);
 			}
 			break;
@@ -1166,10 +1197,29 @@ static bool name_is_dualshock(const char *n)
 // earlier. Both end up as the same nine bytes: four sticks, three of buttons, two triggers.
 static volatile uint32_t last_report_at;
 
+static bool head_click(uint8_t *was, uint8_t click, const uint8_t *finger);
+// What a DualSense's full report says of its jack and touchpad, for the sound over Bluetooth; and what it adds to the output report.
+static void bt_audio_input(Link *l, uint32_t index, const uint8_t *d);
+static void ds5_audio_state(const Link *l, uint32_t index, uint8_t *state);
+static uint8_t ds5_sequence;
+
+// What came on the interrupt channel, for the log: reports of each kind, and the last other one's number and length.
+static volatile uint32_t hid_full_n, hid_full, hid_short, hid_other, hid_other_id, hid_other_n;
+
 static void on_hid_data(Link *l, const uint8_t *d, uint32_t n)
 {
 	if (n < 2 || d[0] != 0xA1)
 		return;
+	if (d[1] == 0x31) {
+		hid_full++;
+		hid_full_n = n;
+	} else if (d[1] == 0x01)
+		hid_short++;
+	else {
+		hid_other++;
+		hid_other_id = d[1];
+		hid_other_n = n;
+	}
 	const uint8_t *report;
 	uint8_t full[9];
 	const uint32_t index = (uint32_t)(l - links);
@@ -1187,6 +1237,8 @@ static void on_hid_data(Link *l, const uint8_t *d, uint32_t n)
 		full[8] = d[8];
 		report = full;
 		l->ds5 = 1;
+		if (n >= 57)
+			bt_audio_input(l, index, d);
 		if (!l->ds5_full) {
 			l->ds5_full = 1;
 			rec_push(REC_NOTE, "a DualSense sends its full reports, link", (int32_t)index, 0, NULL, 0);
@@ -1243,12 +1295,10 @@ static void send_output(uint32_t index)
 	uint8_t *const report = out + 1;
 	const uint32_t strong = shared.rumble[index][0], weak = shared.rumble[index][1];
 	if (l->ds5) {
-		static uint8_t sequence;
-		static const uint8_t lights[4] = { 0x04, 0x0A, 0x15, 0x1B };
 		uint8_t rgb[3];
-		const bool lit = light_for(l->address, rgb);
+		(void)light_for(l->address, rgb);
 		report[0] = 0x31;
-		report[1] = (uint8_t)((sequence++ & 15) << 4);
+		report[1] = (uint8_t)((ds5_sequence++ & 15) << 4);
 		report[2] = 0x10;
 		report[3] = 0x03;  // the motors
 		report[4] = 0x14; // the light bar and the player lights
@@ -1256,10 +1306,11 @@ static void send_output(uint32_t index)
 		report[6] = ds5_left(strong, weak);
 		report[41] = l->ds5_lit ? 0x04 : 0x06; // the improved vibration, and the light bar's setup the first time
 		report[44] = 0x02;
-		report[46] = lit ? lights[index & 3] : 0;
+		report[46] = player_lights(index);
 		report[47] = rgb[0];
 		report[48] = rgb[1];
 		report[49] = rgb[2];
+		ds5_audio_state(l, index, report + 3);
 	} else {
 		report[0] = 0x11;
 		report[1] = 0xC4;
@@ -1288,20 +1339,67 @@ static void send_output(uint32_t index)
 
 static void usb_send_outputs(void);
 
+// The sound over Bluetooth, which carries the motors in each of its packets (about 94 a second): the link it plays to, and when the
+// last packet went (tenths of a second). A game's rumble changes then need no reports of their own, which take radio time from the sound.
+static volatile int32_t bt_audio_link = -1;
+static volatile uint32_t bt_audio_last;
+
 static void do_rumble_send(void)
 {
-	for (uint32_t i = 0; i < LINK_MAX; i++)
+	for (uint32_t i = 0; i < LINK_MAX; i++) {
+		if (bt_audio_link == (int32_t)i && now_tenths() - bt_audio_last < 3)
+			continue;
 		send_output(i);
+	}
 	usb_send_outputs();
 }
 
+// An L2CAP packet that the dongle gave in pieces (a DualSense's long report comes as 48 bytes and the rest): the pieces as they come.
+static uint8_t l2_buf[1100];
+static uint32_t l2_have, l2_need;
+static uint16_t l2_handle;
+
+static void on_acl_whole(const uint8_t *p, uint32_t total);
+
 static void on_acl(const uint8_t *p, uint32_t total)
 {
-	if (total < 8)
+	if (total < 4)
 		return;
 	const uint32_t flags = (uint32_t)(p[1] >> 4) & 3;
-	if (flags == 1)
+	const uint16_t handle = (uint16_t)((p[0] | p[1] << 8) & 0x0FFF);
+	if (flags == 1) {
+		// The next piece of the packet that began.
+		if (!l2_have || handle != l2_handle || l2_have + (total - 4) > sizeof l2_buf) {
+			l2_have = 0;
+			return;
+		}
+		for (uint32_t i = 0; i < total - 4; i++)
+			l2_buf[l2_have + i] = p[4 + i];
+		l2_have += total - 4;
+		if (l2_have >= l2_need) {
+			const uint32_t have = l2_have;
+			l2_have = 0;
+			on_acl_whole(l2_buf, have);
+		}
 		return;
+	}
+	l2_have = 0;
+	if (total < 8)
+		return;
+	const uint32_t need = 8 + (uint32_t)(p[4] | p[5] << 8);
+	if (need > total && need <= sizeof l2_buf && total <= sizeof l2_buf) {
+		for (uint32_t i = 0; i < total; i++)
+			l2_buf[i] = p[i];
+		l2_have = total;
+		l2_need = need;
+		l2_handle = handle;
+		return;
+	}
+	on_acl_whole(p, total);
+}
+
+static void on_acl_whole(const uint8_t *p, uint32_t total)
+{
 	Link *const l = link_by_handle((uint16_t)((p[0] | p[1] << 8) & 0x0FFF));
 	if (!l)
 		return;
@@ -1439,7 +1537,7 @@ static void on_link_event(const uint8_t *e)
 		}
 		if (e[2] != 0) {
 			rec_push(REC_NOTE, "the connection failed, HCI status", e[2], 0, NULL, 0);
-			link_fail(l, e[2] == 0x04 ? "the controller didn't answer: is it in pairing mode?" : "the connection failed");
+			link_fail(l, e[2] == 0x04 ? "No answer" : e[2] == 0x08 || e[2] == 0x22 ? "Timed out" : "Connection failed");
 			break;
 		}
 		l->handle = (uint16_t)(e[3] | e[4] << 8);
@@ -1450,6 +1548,14 @@ static void on_link_event(const uint8_t *e)
 		l->stage = LK_AUTH;
 		l->auth_tries = 1;
 		const uint8_t r[2] = { (uint8_t)l->handle, (uint8_t)(l->handle >> 8) };
+		if (verbose_log) {
+			// What the controller says it is, for the detailed log: its Bluetooth version and maker (event 0x0C), its features
+			// (0x0B) and its host features (0x23, page 1: whether it has simple pairing and secure connections).
+			const uint8_t page[3] = { r[0], r[1], 1 };
+			hci_send(0x041D, r, 2);
+			hci_send(0x041B, r, 2);
+			hci_send(0x041C, page, 3);
+		}
 		hci_send(OP_AUTH_REQUESTED, r, 2);
 		break;
 	}
@@ -1469,7 +1575,16 @@ static void on_link_event(const uint8_t *e)
 			break;
 		if (e[2] != 0) {
 			rec_push(REC_NOTE, "authentication failed, HCI status", e[2], 0, NULL, 0);
-			pair_failure = "pairing failed: it wasn't accepted";
+			fail_for(l->address, "Pairing rejected");
+			// 0x06, key missing: the controller has lost the key kept for it (it was paired with something else since). The
+			// kept one would fail the same way every time, so it is forgotten and the next try pairs afresh.
+			KeyEntry *const stale = e[2] == 0x06 ? find_key(l->address) : NULL;
+			if (stale) {
+				stale->used = 0;
+				keys_dirty = 1;
+				fail_for(l->address, "Pair again");
+				rec_push(REC_NOTE, "the controller had lost its pairing: the kept key is forgotten", 0, 0, NULL, 0);
+			}
 			const uint8_t r[3] = { (uint8_t)l->handle, (uint8_t)(l->handle >> 8), 0x13 };
 			hci_send(OP_DISCONNECT, r, 3);
 			break;
@@ -1554,7 +1669,9 @@ static void on_link_event(const uint8_t *e)
 		uint8_t r[9] = { 0 };
 		for (uint32_t i = 0; i < 6; i++)
 			r[i] = e[2 + i];
-		r[6] = 3;
+		// DisplayYesNo, as a computer's own Bluetooth is: the user confirmation that follows is answered yes at once. A newer
+		// dongle ended the pairing of a DualShock 4 when both sides said they had no input and no output.
+		r[6] = 1;
 		r[7] = 0;
 		r[8] = 4;
 		hci_send(OP_IO_CAPABILITY_REPLY, r, 9);
@@ -1577,7 +1694,7 @@ static void on_link_event(const uint8_t *e)
 		if (e[2] != 0 && (uint16_t)(e[4] | e[5] << 8) == OP_CREATE_CONNECTION) {
 			for (uint32_t i = 0; i < LINK_MAX; i++)
 				if (links[i].stage == LK_CONNECTING && links[i].outgoing)
-					link_fail(&links[i], "the connection was refused by the dongle");
+					link_fail(&links[i], "Rejected by dongle");
 		}
 		break;
 	default:
@@ -1620,7 +1737,7 @@ static void do_housekeeping(void)
 				hci_send(OP_DISCONNECT, r, 3);
 			}
 			if (l->stage != LK_FREE && l->stage != LK_CONNECTED) {
-				pair_failure = "it took too long: put the controller in pairing mode and try again";
+				fail_for(l->address, "Timed out");
 				link_free(l);
 			}
 		}
@@ -1641,6 +1758,7 @@ static void do_soft_restart(void)
 	}
 	cmd_head = cmd_tail = cmd_in_flight = 0;
 	acl_head = acl_tail = 0;
+	acl_outstanding = 0;
 	event_have = acl_have = 0;
 	scan_state = SCAN_IDLE;
 	found_count = 0;
@@ -1671,13 +1789,37 @@ static void do_quiet(void)
 	hci_send(OP_WRITE_SCAN_ENABLE, &no_scan, 1);
 }
 
+// Whether a pad with this address is plugged in by USB, which holds its place.
+static bool cable_holds(const uint8_t *address)
+{
+	for (uint32_t i = 0; i < LINK_MAX; i++)
+		if (usb_used[i] && slot_known[i] && addr_same(slot_addr[i], address))
+			return true;
+	return false;
+}
+
+// A pad plugged in by USB that was asked to connect by Bluetooth: 1 while the cable is in, 2 once it is out and the connection is being
+// tried (every four seconds, up to eight times, unless the pad connects by itself first).
+static uint8_t wait_address[6];
+static volatile uint8_t wait_state;
+static uint32_t wait_tries, wait_next;
+
 static void do_pair_start(void)
 {
 	if (dev_state != DEV_READY)
 		return;
 	Link *const l = link_new(pair_address);
 	if (!l) {
-		pair_failure = "four controllers are connected already";
+		// No link: its pad is plugged in by USB, which holds its place (it connects when the cable is out), or all four places are taken.
+		if (cable_holds(pair_address)) {
+			for (uint32_t i = 0; i < 6; i++)
+				wait_address[i] = pair_address[i];
+			wait_tries = 0;
+			wait_state = 1;
+			fail_for(pair_address, "Connects when unplugged");
+		} else {
+			fail_for(pair_address, "No free place");
+		}
 		return;
 	}
 	if (l->stage != LK_CONNECTING) {
@@ -1701,8 +1843,27 @@ static void do_pair_start(void)
 	rec_push(REC_NOTE, "connecting to a controller, link", (int32_t)(l - links), 0, pair_address, 6);
 }
 
+// What the dongle says of the link's signal (RSSI) and quality, read every 20 seconds while the sound plays.
+static volatile int32_t link_signal = 127, link_quality = -1;
+// Set while the sound plays over Bluetooth: the dongle doesn't listen for a controller's page then, which would take the radio's time.
+static volatile uint32_t bt_scan_off;
+
 static void on_hci_event_inner(const uint8_t *e)
 {
+	if (e[0] == 0x13) {
+		// Number Of Completed Packets: a count of handles, then a handle and its packets for each (one event holds three here).
+		for (uint32_t i = 0; i < e[2] && 6 + i * 4 < (uint32_t)e[1] + 2; i++) {
+			const uint32_t gone = (uint32_t)(e[3 + i * 4 + 2] | e[3 + i * 4 + 3] << 8);
+			acl_outstanding = acl_outstanding > gone ? acl_outstanding - gone : 0;
+		}
+		return;
+	}
+	if (e[0] == 0x05)
+		acl_outstanding = 0;
+	if (e[0] == 0x1D)
+		rec_push(REC_NOTE, "the link's packet types changed, status and types", e[2], e[5] | e[6] << 8, NULL, 0);
+	if (e[0] == 0x1B)
+		rec_push(REC_NOTE, "the link's longest packets, slots", e[4], 0, NULL, 0);
 	if (e[0] != 0x0E) {
 		on_search_event(e);
 		on_link_event(e);
@@ -1728,6 +1889,7 @@ static void on_hci_event_inner(const uint8_t *e)
 		hci_send(OP_READ_VERSION, NULL, 0);
 	} else if (opcode == OP_READ_VERSION) {
 		rec_push(REC_VERSION, "version", 0, 0, e + 6, 8);
+		hci_send(0x1005, NULL, 0); // Read Buffer Size
 		// What the pairing needs: its events, simple pairing, and page scan, so that a paired controller can connect by itself.
 		static const uint8_t mask[8] = { 0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D };
 		static const uint8_t one = 1, page_scan = 2;
@@ -1739,12 +1901,20 @@ static void on_hci_event_inner(const uint8_t *e)
 		hci_send(OP_WRITE_PAGE_SCAN_ACTIVITY, activity, 4);
 		hci_send(OP_WRITE_PAGE_SCAN_TYPE, &one, 1);
 		hci_send(OP_WRITE_SCAN_ENABLE, &page_scan, 1);
+	} else if (opcode == 0x1405) {
+		link_signal = (int8_t)e[8];
+	} else if (opcode == 0x1403) {
+		link_quality = e[8];
+	} else if (opcode == 0x1005) {
+		acl_dongle_size = (uint32_t)(e[6] | e[7] << 8);
+		acl_dongle_count = (uint32_t)(e[9] | e[10] << 8);
+		rec_push(REC_NOTE, "the dongle's data buffers: bytes, count", (int32_t)acl_dongle_size, (int32_t)acl_dongle_count, NULL, 0);
 	} else if (opcode == OP_WRITE_SCAN_ENABLE) {
 		dev_state = DEV_READY;
 	} else if (opcode == OP_READ_SCAN_ENABLE) {
 		if (verbose_log)
 			rec_push(REC_NOTE, "scan enable reads", e[6], 0, NULL, 0);
-		if (!(e[6] & 2)) {
+		if (!(e[6] & 2) && !bt_scan_off) {
 			static const uint8_t page_scan = 2;
 			rec_push(REC_NOTE, "page scan was off; it is set again", 0, 0, NULL, 0);
 			hci_send(OP_WRITE_SCAN_ENABLE, &page_scan, 1);
@@ -1799,7 +1969,9 @@ static long on_event(Transfer *t, long status)
 	}
 	if (event_have >= event_total) {
 		if (event_total <= sizeof event_whole) {
-			rec_push(REC_EVENT, "event", event_whole[0], event_whole[1], event_whole, event_total < 16 ? event_total : 16);
+			// Number Of Completed Packets comes for each packet of the sound: not worth a line each.
+			if (event_whole[0] != 0x13)
+				rec_push(REC_EVENT, "event", event_whole[0], event_whole[1], event_whole, event_total < 16 ? event_total : 16);
 			on_hci_event(event_whole);
 		}
 		event_have = 0;
@@ -2009,7 +2181,39 @@ typedef struct {
 	int16_t samples[RING_FRAMES][2];
 } SoundRing;
 static SoundRing rings[RINGS];
-static void *volatile audio_owner; // the one pad that is playing
+static void *volatile audio_owner; // the one pad or sound device that is playing
+
+// ---- a USB headset or sound device (USB Audio Class 1) on a full speed port, which the console's OHCI controller serves.
+// UsbdQueueIsochTransfer takes the same block there, read from kernel 17559's code at 0x800DC9A8: one packet each
+// millisecond, EIGHT at most in a transfer (it fills the controller's eight offsets without looking), and the callback
+// gets that many statuses. A transfer that is cancelled comes back through the same callback.
+enum { HEAD_FREE, HEAD_CLAIMED, HEAD_SETUP, HEAD_RUN, HEAD_FAILED, HEAD_CLOSING };
+enum { HEAD_PACKETS = 8, HEAD_SAMPLES = HEAD_PACKETS * 48, HEAD_TRANSFERS = 3, HEAD_CONFIG_MOST = 1024 };
+enum { HS_HEADER, HS_CONFIG, HS_CURRENT, HS_SET_CONFIG, HS_SET_ALT, HS_SET_RATE, HS_MUTE, HS_VOLUME_NOW, HS_VOLUME_MOST,
+	HS_VOLUME_SET };
+// Usbd's host controllers, by the low two bits of a node's byte 8; bit 1 of a controller's byte 150 says it is OHCI.
+enum { K_HOSTS = 0x801A8230 };
+typedef struct {
+	volatile uint32_t state;
+	void *volatile node;
+	uint16_t vid, pid, max_packet;
+	uint8_t step, config, interface, alternate, endpoint, sample_bytes, set_rate;
+	// The device's own mute and volume for what comes over USB: its feature unit, and which channels have which.
+	uint8_t control_interface, unit, mutes, volumes, channel;
+	int16_t volume;
+	Control control __attribute__((aligned(16)));
+	Transfer audio_ep __attribute__((aligned(16)));
+	Transfer closer_audio __attribute__((aligned(16)));
+	Transfer closer_control __attribute__((aligned(16)));
+	IsoTransfer audio[HEAD_TRANSFERS] __attribute__((aligned(16)));
+	volatile uint32_t control_busy, control_open, audio_open, pending, completed, bad, status;
+} UsbHead;
+static UsbHead head __attribute__((aligned(16)));
+static uint8_t head_buffer[HEAD_TRANSFERS][0x1000] __attribute__((aligned(0x1000)));
+static uint8_t head_control_buffer[0x1000] __attribute__((aligned(0x1000)));
+static uint16_t head_lengths[HEAD_PACKETS];
+static int32_t head_mix[HEAD_SAMPLES][2];
+static volatile uint32_t head_allowed, head_level = 6;
 static volatile uint32_t audio_underruns, audio_overruns;
 static volatile uint32_t speaker_on, volume_level = 7, headphone_level = 4;
 // What a sample is multiplied by, in 256ths, for each volume: 7 is the sound as it is mixed.
@@ -2029,10 +2233,10 @@ static int32_t clip16(int32_t v)
 	return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
 }
 
-static void audio_fill(UsbPad *p, uint8_t *buffer)
+// The next count samples of all the console's sound clients together.
+static void audio_mix(int32_t (*mix)[2], uint32_t count)
 {
-	static int32_t mix[CHUNK][2];
-	for (uint32_t i = 0; i < CHUNK; i++)
+	for (uint32_t i = 0; i < count; i++)
 		mix[i][0] = mix[i][1] = 0;
 	for (uint32_t n = 0; n < RINGS; n++) {
 		SoundRing *const r = &rings[n];
@@ -2043,20 +2247,33 @@ static void audio_fill(UsbPad *p, uint8_t *buffer)
 				continue;
 			r->primed = 1;
 		}
-		if (fill <= CHUNK) {
+		if (fill <= count) {
 			r->primed = 0;
 			audio_underruns++;
 			continue;
 		}
-		const uint32_t take = fill > RING_HIGH ? CHUNK + 1 : fill < RING_LOW ? CHUNK - 1 : CHUNK;
-		for (uint32_t i = 0; i < CHUNK; i++) {
-			const int16_t *const sample = r->samples[(read + i * take / CHUNK) & RING_MASK];
+		const uint32_t take = fill > RING_HIGH ? count + count / CHUNK : fill < RING_LOW ? count - count / CHUNK : count;
+		for (uint32_t i = 0; i < count; i++) {
+			const int16_t *const sample = r->samples[(read + i * take / count) & RING_MASK];
 			mix[i][0] += sample[0];
 			mix[i][1] += sample[1];
 		}
 		BARRIER();
 		r->read = read + take;
 	}
+}
+
+static void audio_fill(UsbPad *p, uint8_t *buffer)
+{
+	static int32_t mix[CHUNK][2];
+	// The sound goes to one place: a headset that is plugged in has it, and a pad gets it back when the headset goes.
+	if (!audio_owner)
+		audio_owner = p;
+	if (audio_owner == p)
+		audio_mix(mix, CHUNK);
+	else
+		for (uint32_t i = 0; i < CHUNK; i++)
+			mix[i][0] = mix[i][1] = 0;
 	uint16_t *out = (uint16_t *)buffer;
 	const bool stereo = p->headphones != 0;
 	// The jack and the speaker each have their own volume.
@@ -2173,13 +2390,12 @@ static void usb_send_pad(UsbPad *p)
 		p->out_dirty = 1;
 		return;
 	}
-	static const uint8_t lights[4] = { 0x04, 0x0A, 0x15, 0x1B };
 	uint8_t *const b = usb_out_buffer[p - upads];
 	for (uint32_t i = 0; i < 64; i++)
 		b[i] = 0;
 	const uint32_t strong = shared.rumble[p->slot][0], weak = shared.rumble[p->slot][1];
 	uint8_t c[3];
-	const bool lit = light_for(p->mac_ok ? p->mac : NULL, c);
+	(void)light_for(p->mac_ok ? p->mac : NULL, c);
 	uint32_t length;
 	if (p->is5) {
 		b[0] = 0x02;
@@ -2189,7 +2405,7 @@ static void usb_send_pad(UsbPad *p)
 		b[4] = ds5_left(strong, weak);
 		b[39] = p->lit ? 0x04 : 0x06;
 		b[42] = 0x02;
-		b[44] = lit ? lights[p->slot & 3] : 0;
+		b[44] = player_lights(p->slot);
 		b[45] = c[0];
 		b[46] = c[1];
 		b[47] = c[2];
@@ -2313,8 +2529,6 @@ static void usb_begin_close(UsbPad *p)
 	}
 	shared.connected[p->slot] = 0;
 	shared.rumble[p->slot][0] = shared.rumble[p->slot][1] = 0;
-	if (shared.primary == p->slot)
-		shared.primary = 0xFF;
 	p->cancel_sent = 0;
 	p->close_phase = 0;
 	usb_close_step(p);
@@ -2493,7 +2707,7 @@ static long usb_in_done(Transfer *t, long status)
 			usb_send_pad(p);
 		}
 		// A click of the touchpad (bit 1 of byte 10), with the first finger's place across it (0 to 1919): bytes 33 to 36.
-		if (p->is5 && p->audio_state == AUDIO_PLAYING) {
+		if (p->is5 && !head_click(&p->pad_click, (d[10] >> 1) & 1, d + 33) && p->audio_state == AUDIO_PLAYING) {
 			const uint8_t click = (d[10] >> 1) & 1;
 			if (click && !p->pad_click && !(d[33] & 0x80) && audio_audible(p)) {
 				const uint32_t x = (uint32_t)(d[34] | (d[35] & 0x0F) << 8);
@@ -2607,6 +2821,383 @@ static bool usb_remove(void *node)
 	return false;
 }
 
+static void head_close_step(void);
+static void head_done(IsoTransfer *t, const uint32_t *status, const uint16_t *lengths);
+
+// A click of a DualSense's touchpad while a headset plays: the right half is louder, the left quieter. finger is the
+// first finger's three bytes (bit 7 of the first: not touching; then its place across, 0 to 1919). False without a
+// headset, when the touchpad is the pad's own volume as before.
+static bool head_click(uint8_t *was, uint8_t click, const uint8_t *finger)
+{
+	if (head.state != HEAD_RUN)
+		return false;
+	if (click && !*was && !(finger[0] & 0x80)) {
+		const uint32_t x = (uint32_t)(finger[1] | (finger[2] & 0x0F) << 8);
+		if (x >= 960 && head_level < 10)
+			head_level++;
+		else if (x < 960 && head_level > 0)
+			head_level--;
+		rec_push(REC_NOTE, "headset: the touchpad set the volume to, finger at", (int32_t)head_level, (int32_t)x, NULL, 0);
+	}
+	*was = click;
+	return true;
+}
+
+static void head_fill(uint8_t *out)
+{
+	if (audio_owner == &head)
+		audio_mix(head_mix, HEAD_SAMPLES);
+	else
+		for (uint32_t i = 0; i < HEAD_SAMPLES; i++)
+			head_mix[i][0] = head_mix[i][1] = 0;
+	const int32_t gain = headphone_gain[head_level <= 10 ? head_level : 10];
+	for (uint32_t i = 0; i < HEAD_SAMPLES; i++) {
+		const int32_t pair[2] = { clip16(clip16(head_mix[i][0]) * gain >> 8), clip16(clip16(head_mix[i][1]) * gain >> 8) };
+		for (uint32_t c = 0; c < 2; c++) {
+			if (head.sample_bytes == 3)
+				*out++ = 0;
+			*out++ = (uint8_t)pair[c];
+			*out++ = (uint8_t)(pair[c] >> 8);
+		}
+	}
+}
+
+static void head_submit(uint32_t which)
+{
+	IsoTransfer *const t = &head.audio[which];
+	head_fill(head_buffer[which]);
+	t->endpoint = head.audio_ep.endpoint;
+	t->saved_endpoint = head.audio_ep.endpoint;
+	t->callback = (void *)head_done;
+	t->link = 0;
+	t->buffer = head_buffer[which];
+	t->length = HEAD_SAMPLES * 2u * head.sample_bytes;
+	t->packets = HEAD_PACKETS;
+	t->start_slot = t->high_speed = t->spare = 0;
+	head.pending++;
+	BARRIER();
+	queue_isoch(head.node, t, head_lengths);
+}
+
+static void head_done(IsoTransfer *t, const uint32_t *status, const uint16_t *lengths)
+{
+	(void)lengths;
+	head.pending--;
+	head.completed++;
+	for (uint32_t i = 0; i < HEAD_PACKETS; i++)
+		if (status[i] != 0) {
+			head.bad++;
+			head.status = status[i];
+		}
+	if (head.state == HEAD_CLOSING)
+		head_close_step();
+	else if (head.state == HEAD_RUN)
+		head_submit((uint32_t)(t - head.audio));
+}
+
+static void head_fail(const char *why, int32_t a)
+{
+	head.state = HEAD_FAILED;
+	rec_push(REC_NOTE, why, a, (int32_t)(head.vid << 16 | head.pid), NULL, 0);
+}
+
+static void head_play(void)
+{
+	const uint8_t *const node = head.node;
+	const uint8_t *const host = ((const uint8_t *const *)(uintptr_t)K_HOSTS)[node[8] & 3];
+	if (!queue_isoch) {
+		head_fail("headset: the console's sound is off, nothing done", 0);
+		return;
+	}
+	// A high speed device, or one behind a hub on the other kind of controller, takes another path: not handled.
+	if (!host || !(host[150] & 2)) {
+		head_fail("headset: not on the full speed controller, nothing done; the node's byte 8", node[8]);
+		return;
+	}
+	const int32_t opened = UsbdOpenEndpoint(head.node, 1, head.endpoint, head.max_packet, 1, &head.audio_ep);
+	rec_push(REC_NOTE, "headset: opened the sound endpoint, result", opened, (int32_t)head.audio_ep.endpoint, NULL, 0);
+	if (opened < 0 || !head.audio_ep.endpoint) {
+		head_fail("headset: the endpoint didn't open", opened);
+		return;
+	}
+	head.audio_open = 1;
+	for (uint32_t i = 0; i < HEAD_PACKETS; i++)
+		head_lengths[i] = (uint16_t)(48u * 2u * head.sample_bytes);
+	// What is in the rings is old.
+	for (uint32_t i = 0; i < RINGS; i++) {
+		rings[i].read = rings[i].write;
+		rings[i].primed = 0;
+	}
+	head.state = HEAD_RUN;
+	BARRIER();
+	audio_owner = &head;
+	for (uint32_t i = 0; i < HEAD_TRANSFERS; i++)
+		head_submit(i);
+	rec_push(REC_NOTE, "headset: playing; bytes a sample, endpoint", head.sample_bytes, head.endpoint, NULL, 0);
+}
+
+// The first setting of a streaming interface that takes stereo PCM at 48 kHz in 16 or 24 bits.
+static void head_request(uint8_t step, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint16_t length);
+
+static void head_parse_controls(const uint8_t *d, uint32_t total)
+{
+	bool control = false;
+	uint8_t from_usb = 0;
+	for (uint32_t at = 0; at + 2 <= total;) {
+		const uint32_t length = d[at];
+		if (length < 2 || at + length > total)
+			break;
+		const uint8_t *const x = d + at;
+		if (x[1] == 4 && length >= 9) {
+			control = x[5] == 1 && x[6] == 1;
+			if (control)
+				head.control_interface = x[2];
+		} else if (control && x[1] == 0x24 && length >= 8 && x[2] == 2 && x[4] == 1 && x[5] == 1) {
+			from_usb = x[3];
+		} else if (control && x[1] == 0x24 && length >= 8 && x[2] == 6 && from_usb && x[4] == from_usb && x[5]) {
+			head.unit = x[3];
+			// The master channel, then the left and the right.
+			for (uint32_t c = 0; c < 3 && 6 + c * x[5] < length - 1u; c++) {
+				if (x[6 + c * x[5]] & 1)
+					head.mutes |= (uint8_t)(1u << c);
+				if (x[6 + c * x[5]] & 2)
+					head.volumes |= (uint8_t)(1u << c);
+			}
+		}
+		at += length;
+	}
+}
+
+// Unmutes each channel that can be, then sets each volume to 0 dB, or to the most the device has if that is less.
+// Returns false once there is nothing more to ask. A device that refuses any of it is played to all the same.
+static bool head_next_setting(void)
+{
+	for (; head.mutes; head.mutes &= (uint8_t)(head.mutes - 1)) {
+		const uint32_t c = (uint32_t)__builtin_ctz(head.mutes);
+		head.mutes &= (uint8_t)(head.mutes - 1);
+		head_control_buffer[0] = 0;
+		head_request(HS_MUTE, 0x21, 0x01, (uint16_t)(0x0100 | c), (uint16_t)(head.unit << 8 | head.control_interface), 1);
+		return true;
+	}
+	if (head.volumes) {
+		head.channel = (uint8_t)__builtin_ctz(head.volumes);
+		head.volumes &= (uint8_t)(head.volumes - 1);
+		head_request(HS_VOLUME_NOW, 0xA1, 0x81, (uint16_t)(0x0200 | head.channel), (uint16_t)(head.unit << 8 | head.control_interface), 2);
+		return true;
+	}
+	return false;
+}
+
+static bool head_parse(const uint8_t *d, uint32_t total)
+{
+	bool streaming = false, pcm = false, format = false;
+	for (uint32_t at = 0; at + 2 <= total;) {
+		const uint32_t length = d[at];
+		if (length < 2 || at + length > total)
+			break;
+		const uint8_t *const x = d + at;
+		if (x[1] == 4 && length >= 9) {
+			streaming = x[5] == 1 && x[6] == 2 && x[3] != 0;
+			pcm = format = false;
+			head.interface = x[2];
+			head.alternate = x[3];
+		} else if (streaming && x[1] == 0x24 && length >= 7 && x[2] == 1) {
+			pcm = x[5] == 1 && x[6] == 0;
+		} else if (streaming && x[1] == 0x24 && length >= 8 && x[2] == 2 && x[3] == 1) {
+			bool at_48000 = false;
+			if (x[7] == 0 && length >= 14)
+				at_48000 = (uint32_t)(x[8] | x[9] << 8 | x[10] << 16) <= 48000 && (uint32_t)(x[11] | x[12] << 8 | x[13] << 16) >= 48000;
+			for (uint32_t k = 0; k < x[7] && 11 + 3 * k <= length; k++)
+				if ((uint32_t)(x[8 + 3 * k] | x[9 + 3 * k] << 8 | x[10 + 3 * k] << 16) == 48000)
+					at_48000 = true;
+			format = at_48000 && x[4] == 2 && (x[5] == 2 || x[5] == 3);
+			head.sample_bytes = x[5];
+			head.set_rate = x[7] != 1;
+		} else if (streaming && pcm && format && x[1] == 5 && length >= 7 && !(x[2] & 0x80) && (x[3] & 3) == 1) {
+			head.endpoint = x[2];
+			head.max_packet = (uint16_t)((x[4] | x[5] << 8) & 0x7FF);
+			if (head.max_packet >= 48u * 2u * head.sample_bytes && head.max_packet <= 1023)
+				return true;
+		}
+		at += length;
+	}
+	return false;
+}
+
+static long head_control_done(Transfer *t, long status);
+
+static void head_request(uint8_t step, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint16_t length)
+{
+	head.step = step;
+	head.control.t.saved_endpoint = head.control.t.endpoint;
+	head.control.t.callback = (void *)head_control_done;
+	head.control.t.flags = 1;
+	head.control.t.state = 0;
+	head.control.t.buffer = length ? head_control_buffer : NULL;
+	head.control.t.length = length;
+	head.control.request_type = type;
+	head.control.request = request;
+	head.control.value = __builtin_bswap16(value);
+	head.control.index = __builtin_bswap16(index);
+	head.control.length = __builtin_bswap16(length);
+	head.control_busy = 1;
+	UsbdQueueAsyncTransfer(head.node, &head.control);
+}
+
+static long head_control_done(Transfer *t, long status)
+{
+	(void)t;
+	head.control_busy = 0;
+	if (head.state == HEAD_CLOSING) {
+		head_close_step();
+		return 0;
+	}
+	if (head.state != HEAD_SETUP)
+		return 0;
+	// A device may refuse to be told its rate, mute or volume: those failures are let by.
+	if (status != 0 && head.step < HS_SET_RATE) {
+		head_fail("headset: a request failed, step", head.step);
+		return 0;
+	}
+	const uint8_t *const b = head_control_buffer;
+	if (head.step == HS_HEADER) {
+		uint32_t total = (uint32_t)(b[2] | b[3] << 8);
+		head.config = b[5];
+		if (total > HEAD_CONFIG_MOST)
+			total = HEAD_CONFIG_MOST;
+		head_request(HS_CONFIG, 0x80, 6, 0x0200, 0, (uint16_t)total);
+	} else if (head.step == HS_CONFIG) {
+		head_parse_controls(b, __builtin_bswap16(head.control.length));
+		if (!head_parse(b, __builtin_bswap16(head.control.length)))
+			head_fail("headset: no stereo 48 kHz output that can be used", 0);
+		else
+			head_request(HS_CURRENT, 0x80, 8, 0, 0, 1);
+	} else if (head.step == HS_CURRENT && b[0] != head.config) {
+		// Only if it isn't set: setting it again would reset the device's other interfaces, which others may hold.
+		head_request(HS_SET_CONFIG, 0x00, 9, head.config, 0, 0);
+	} else if (head.step == HS_CURRENT || head.step == HS_SET_CONFIG) {
+		head_request(HS_SET_ALT, 0x01, 11, head.alternate, head.interface, 0);
+	} else if (head.step == HS_SET_ALT && head.set_rate) {
+		head_control_buffer[0] = 0x80;
+		head_control_buffer[1] = 0xBB;
+		head_control_buffer[2] = 0;
+		head_request(HS_SET_RATE, 0x22, 1, 0x0100, head.endpoint, 3);
+	} else if (head.step == HS_VOLUME_NOW) {
+		head.volume = status ? 0 : (int16_t)(b[0] | b[1] << 8);
+		rec_push(REC_NOTE, "headset: the volume was, in 1/256 dB, channel", head.volume, head.channel, NULL, 0);
+		head_request(HS_VOLUME_MOST, 0xA1, 0x83, (uint16_t)(0x0200 | head.channel), (uint16_t)(head.unit << 8 | head.control_interface), 2);
+	} else if (head.step == HS_VOLUME_MOST) {
+		const int16_t most = status ? 0 : (int16_t)(b[0] | b[1] << 8);
+		const int16_t wanted = most < 0 ? most : 0;
+		rec_push(REC_NOTE, "headset: the most is, set to", most, wanted, NULL, 0);
+		head_control_buffer[0] = (uint8_t)wanted;
+		head_control_buffer[1] = (uint8_t)((uint16_t)wanted >> 8);
+		head_request(HS_VOLUME_SET, 0x21, 0x01, (uint16_t)(0x0200 | head.channel), (uint16_t)(head.unit << 8 | head.control_interface), 2);
+	} else {
+		if (head.step == HS_MUTE || head.step == HS_VOLUME_SET)
+			rec_push(REC_NOTE, "headset: a mute or volume setting, result", (int32_t)status, head.step, NULL, 0);
+		if (!head_next_setting())
+			head_play();
+	}
+	return 0;
+}
+
+static long head_closed(Transfer *t, long status)
+{
+	(void)t;
+	(void)status;
+	head_close_step();
+	return 0;
+}
+
+static void head_close_step(void)
+{
+	void *const node = head.node;
+	if (!node || head.control_busy || head.pending)
+		return;
+	if (head.audio_open) {
+		head.audio_open = 0;
+		head.closer_audio.callback = (void *)head_closed;
+		head.closer_audio.flags = 1;
+		head.closer_audio.state = 0;
+		head.closer_audio.saved_endpoint = head.audio_ep.endpoint;
+		UsbdQueueCloseEndpoint(node, &head.closer_audio);
+		return;
+	}
+	if (head.control_open) {
+		head.control_open = 0;
+		head.closer_control.callback = (void *)head_closed;
+		head.closer_control.flags = 1;
+		head.closer_control.state = 0;
+		head.closer_control.saved_endpoint = head.control.t.endpoint;
+		UsbdQueueCloseDefaultEndpoint(node, &head.closer_control);
+		return;
+	}
+	head.node = NULL;
+	UsbdRemoveDeviceComplete(node);
+	head.state = HEAD_FREE;
+	rec_push(REC_NOTE, "headset: let go; transfers completed, milliseconds with an error", (int32_t)head.completed,
+		(int32_t)head.bad, NULL, 0);
+}
+
+static void head_begin_close(void)
+{
+	if (!head.node || head.state == HEAD_CLOSING || head.state == HEAD_FREE)
+		return;
+	head.state = HEAD_CLOSING;
+	if (audio_owner == &head)
+		audio_owner = NULL;
+	head_close_step();
+}
+
+// Whether the audio control interface at q has an input terminal fed from USB, which is a device that plays what it is
+// sent. A microphone has none, and is left alone.
+static bool head_plays(const uint8_t *q)
+{
+	for (uint32_t at = q[0]; at < 256;) {
+		const uint8_t *const x = q + at;
+		if (x[0] < 3 || x[1] != 0x24)
+			return false;
+		if (x[0] >= 8 && x[2] == 2 && x[4] == 1 && x[5] == 1)
+			return true;
+		at += x[0];
+	}
+	return false;
+}
+
+// An audio control interface of the first USB audio standard, on a device that plays: it is taken. Not Microsoft's own,
+// which the console knows what to do with.
+static bool head_claim(const uint8_t *q, uint16_t vid, uint16_t pid)
+{
+	if (!head_allowed || head.state != HEAD_FREE || vid == 0x054C || vid == 0x045E || (uintptr_t)q <= 0x10000000u || q[1] != 4 ||
+			q[5] != 1 || q[6] != 1 || q[7] != 0 || q[0] < 9 || !head_plays(q))
+		return false;
+	uint8_t *const raw = (uint8_t *)&head;
+	for (uint32_t i = 0; i < sizeof head; i++)
+		raw[i] = 0;
+	head.vid = vid;
+	head.pid = pid;
+	head.state = HEAD_CLAIMED;
+	return true;
+}
+
+static bool head_add(void *node)
+{
+	const uint8_t *const d = UsbdGetDeviceDescriptor(node);
+	if (head.state != HEAD_CLAIMED || head.node || !d || (uint16_t)(d[8] | d[9] << 8) != head.vid ||
+			(uint16_t)(d[10] | d[11] << 8) != head.pid)
+		return false;
+	UsbdAddDeviceComplete(node, 0);
+	head.node = node;
+	const int32_t opened = UsbdOpenDefaultEndpoint(node, &head.control);
+	rec_push(REC_NOTE, "headset: added; control endpoint result, vendor and product", opened,
+		(int32_t)(head.vid << 16 | head.pid), NULL, 0);
+	head.control_open = 1;
+	head.state = HEAD_SETUP;
+	head_request(HS_HEADER, 0x80, 6, 0x0200, 0, 9);
+	return true;
+}
+
 // Usbd's callbacks: a device it offers, one it hands over, one that went away.
 static uint32_t on_match(const uint8_t *interface_descriptor, const uint8_t *device_descriptor, Driver *self)
 {
@@ -2617,6 +3208,8 @@ static uint32_t on_match(const uint8_t *interface_descriptor, const uint8_t *dev
 	// Every device the kernel offers is logged, taken or not: what other drivers (the HID driver in launch.ini) are offered too.
 	rec_push(REC_NOTE, "a device was offered, vendor and product", (int32_t)(vid << 16 | pid),
 		(int32_t)(device_descriptor[4] << 16 | device_descriptor[5] << 8 | device_descriptor[6]), NULL, 0);
+	if (head_claim(interface_descriptor, vid, pid))
+		return 1;
 	// The USB probe: a Sony device's descriptors, and its interface's with the HID and endpoint descriptors that follow it. Never taken.
 	if (vid == 0x054C) {
 		rec_push(REC_USBPROBE, "Sony device descriptor", 0, 18, device_descriptor, 18);
@@ -2659,6 +3252,8 @@ static uint32_t on_match(const uint8_t *interface_descriptor, const uint8_t *dev
 
 static void on_add_device(void *node)
 {
+	if (head_add(node))
+		return;
 	{
 		const uint8_t *const dd = UsbdGetDeviceDescriptor(node);
 		if (dd && dd[8] == 0x4C && dd[9] == 0x05) {
@@ -2677,6 +3272,7 @@ static void on_add_device(void *node)
 	control_busy = 0;
 	cmd_head = cmd_tail = cmd_in_flight = 0;
 	acl_head = acl_tail = acl_out_busy = 0;
+	acl_outstanding = 0;
 	bulk_in_open = bulk_out_open = bulk_in_pending = bulk_out_pending = 0;
 	acl_have = 0;
 	for (uint32_t i = 0; i < LINK_MAX; i++)
@@ -2698,6 +3294,10 @@ static void on_remove_device(void *node)
 {
 	if (usb_remove(node))
 		return;
+	if (head.node == node) {
+		head_begin_close();
+		return;
+	}
 	rec_push(REC_NOTE, "a device was removed, node, then the dongle's node", (int32_t)(uintptr_t)node, (int32_t)(uintptr_t)node_in_use, NULL, 0);
 	if (node != node_in_use || dev_state == DEV_NONE) {
 		// Not the dongle's: a pad that went again before it was added (its reservation is let go).
@@ -3222,11 +3822,19 @@ static void ring_push(uint32_t driver, const uint32_t *samples)
 	r->write = write + FRAME_SAMPLES;
 }
 
+// Set while a DualSense is played to over Bluetooth: the rings are filled then too. The encoder's thread waits on the event, which each
+// frame of the console's sound sets: a sleep ends only at the kernel's tick (about 16 ms), which sent the packets in uneven bursts.
+static volatile uint32_t bt_audio_on;
+static HANDLE bt_wake;
+
 static uint32_t hook_submit(uint32_t driver, const uint32_t *samples, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
-	const UsbPad *const owner = audio_owner;
-	if (samples && owner && audio_audible(owner))
+	const void *const owner = audio_owner;
+	if (samples && ((owner && (owner == &head || audio_audible(owner))) || bt_audio_on)) {
 		ring_push(driver, samples);
+		if (bt_audio_on && bt_wake)
+			(void)NtSetEvent(bt_wake, NULL);
+	}
 	return original_submit(driver, samples, a, b, c, d);
 }
 
@@ -3275,6 +3883,409 @@ static void install_audio_capture(void)
 	xsdk_plugin_log("audio capture: hooked");
 }
 
+// ---- the sound over Bluetooth, for a DualSense (not while the sound plays on USB: a headset or a pad on a cable has it first).
+// A thread of its own takes 512 samples from the rings every 10.667 ms (the pad's pace), makes them 480, encodes them as one Opus
+// packet of 200 bytes (160 kbit/s), and hands that to Usbd's DPC, which puts it in an output report (0x35, 334 bytes, with no haptics
+// block: with one, 0x36, it needs two radio packets and the link drops a third of them) and sends it. The rules are the USB ones: the jack and the speaker each have their volume, the touchpad's click
+// sets the one that is playing, the speaker is heard only when switched on, and the sound goes mono to the speaker.
+enum { BT_TAKE = 512, BT_REPORT = 398, BT_MAIL = 4, BT_FRAGMENT = 420 };
+static uint8_t bt_mail[BT_MAIL][BT_OPUS_BYTES];
+static volatile uint32_t bt_mail_head, bt_mail_tail, bt_audio_queued;
+static volatile uint32_t bt_audio_sent, bt_audio_dropped, bt_audio_failed, bt_audio_slowest, bt_audio_time, bt_audio_timed;
+static Kdpc bt_audio_dpc, bt_setup_dpc, bt_scan_dpc, link_dpc;
+// For the log: the longest time between two packets leaving, and how many were over 16 ms and over 30 ms (10.7 is right).
+static volatile uint32_t bt_gap_max, bt_gap_late, bt_gap_very_late;
+
+// Read RSSI and Read Link Quality of the first connected link, for the log.
+static void link_routine(Kdpc *dpc, void *context, void *arg1, void *arg2)
+{
+	(void)dpc;
+	(void)context;
+	(void)arg1;
+	(void)arg2;
+	for (uint32_t i = 0; i < LINK_MAX; i++)
+		if (links[i].stage == LK_CONNECTED && dev_state == DEV_READY) {
+			const uint8_t r[2] = { (uint8_t)links[i].handle, (uint8_t)(links[i].handle >> 8) };
+			hci_send(0x1405, r, 2);
+			hci_send(0x1403, r, 2);
+			break;
+		}
+}
+
+static bool link_audible(const Link *l)
+{
+	return l->headphones || speaker_on;
+}
+
+// The state as both kinds of report carry it, from the first flag byte: the volumes and where the sound goes.
+static void ds5_audio_state(const Link *l, uint32_t index, uint8_t *state)
+{
+	if (bt_audio_link != (int32_t)index)
+		return;
+	state[0] |= 0xB0;  // the headphone and speaker volumes and the audio path are valid
+	state[1] |= 0x80;  // the second audio control is valid
+	state[4] = 0x60;   // headphones
+	state[5] = 0x64;   // speaker
+	state[7] = l->headphones ? 0x00 : 0x30; // the headphones in stereo, or the internal speaker
+	state[37] = 0x05;  // the speaker's preamplifier
+}
+
+// The link, for the log: the pad's reports and the longest time between two of them (microseconds), and those over 30 ms.
+static volatile uint32_t link_reports, link_gap, link_late;
+static uint64_t link_last_report;
+
+// From a full report (the USB report's bytes one further on): the headphone jack, and clicks of the touchpad.
+static void bt_audio_input(Link *l, uint32_t index, const uint8_t *d)
+{
+	if (bt_audio_link == (int32_t)index) {
+		const uint64_t now = read_timebase();
+		if (link_last_report) {
+			const uint32_t gap = (uint32_t)(now - link_last_report) / 50;
+			if (gap > link_gap)
+				link_gap = gap;
+			if (gap > 30000)
+				link_late++;
+		}
+		link_last_report = now;
+		link_reports++;
+	}
+	if ((d[56] & 1) != l->headphones) {
+		l->headphones = d[56] & 1;
+		if (bt_audio_link == (int32_t)index) {
+			rec_push(REC_NOTE, "audio: headphones in the Bluetooth pad's jack", l->headphones, d[56], NULL, 0);
+			send_output(index);
+		}
+	}
+	const uint8_t click = (d[12] >> 1) & 1;
+	// With a headset in use the touchpad is its volume.
+	if (head_click(&l->pad_click, click, d + 35))
+		return;
+	if (click && !l->pad_click && !(d[35] & 0x80) && bt_audio_link == (int32_t)index && link_audible(l)) {
+		const uint32_t x = (uint32_t)(d[36] | (d[37] & 0x0F) << 8);
+		volatile uint32_t *const level = l->headphones ? &headphone_level : &volume_level;
+		if (x >= 960 && *level < 10)
+			(*level)++;
+		else if (x < 960 && *level > 0)
+			(*level)--;
+		rec_push(REC_NOTE, l->headphones ? "audio: the touchpad set the headphone volume to, finger at" :
+			"audio: the touchpad set the speaker volume to, finger at", (int32_t)*level, (int32_t)x, NULL, 0);
+	}
+	l->pad_click = click;
+}
+
+static void bt_send_audio(const Link *l, uint32_t index, const uint8_t *packet, uint32_t bytes)
+{
+	static uint8_t message[1 + BT_REPORT];
+	static uint8_t counter;
+	const uint32_t audio_at = 76, need = audio_at + 2 + bytes + 4;
+	uint32_t number = 0x32, report = 142;
+	while (report < need && report < BT_REPORT) {
+		number++;
+		report += 64;
+	}
+	if (need > report)
+		return;
+	const uint32_t length = 1 + report;
+	const uint32_t total = 4 + length; // with the L2CAP header
+	const uint32_t fragment = acl_dongle_size && acl_dongle_size < BT_FRAGMENT ? acl_dongle_size : BT_FRAGMENT;
+	const uint32_t pieces = (total + fragment - 1) / fragment;
+	const uint32_t buffers = acl_dongle_count ? acl_dongle_count : 6;
+	const uint32_t waiting = (acl_head + ACL_QUEUE - acl_tail) % ACL_QUEUE;
+	// A frame that would wait is old by the time it leaves: it is dropped, and one of the dongle's buffers is left for the rest.
+	if (waiting + pieces >= ACL_QUEUE || acl_outstanding + waiting + pieces + 1 > buffers) {
+		bt_audio_dropped++;
+		return;
+	}
+	for (uint32_t i = 0; i < sizeof message; i++)
+		message[i] = 0;
+	message[0] = 0xA2;
+	uint8_t *const r = message + 1;
+	r[0] = (uint8_t)number;
+	r[1] = (uint8_t)((ds5_sequence++ & 15) << 4);
+	r[2] = 0x91; // a block of settings, 7 bytes
+	r[3] = 7;
+	r[4] = 0xFE;
+	for (uint32_t i = 5; i <= 9; i++)
+		r[i] = 64;
+	r[10] = counter++;
+	r[11] = 0x90; // the state, 63 bytes
+	r[12] = 63;
+	uint8_t *const state = r + 13;
+	state[0] = 0x03;
+	state[2] = ds5_right(shared.rumble[index][0], shared.rumble[index][1]);
+	state[3] = ds5_left(shared.rumble[index][0], shared.rumble[index][1]);
+	state[38] = 0x04;
+	ds5_audio_state(l, index, state);
+	r[audio_at] = l->headphones ? 0x96 : 0x93; // the headphones' or the speaker's packet
+	r[audio_at + 1] = (uint8_t)bytes;
+	for (uint32_t i = 0; i < bytes; i++)
+		r[audio_at + 2 + i] = packet[i];
+	const uint8_t seed = 0xA2;
+	uint32_t crc = crc32_update(0xFFFFFFFFu, &seed, 1);
+	crc = ~crc32_update(crc, r, report - 4);
+	r[report - 4] = (uint8_t)crc;
+	r[report - 3] = (uint8_t)(crc >> 8);
+	r[report - 2] = (uint8_t)(crc >> 16);
+	r[report - 1] = (uint8_t)(crc >> 24);
+
+	const uint16_t cid = l->ch[1].remote;
+	const uint8_t header[4] = { (uint8_t)length, (uint8_t)(length >> 8), (uint8_t)cid, (uint8_t)(cid >> 8) };
+	uint32_t at = 0;
+	while (at < total) {
+		const uint32_t n = total - at < fragment ? total - at : fragment;
+		AclOut *const out = &acl_queue[acl_head];
+		// The first piece is marked as a packet's start, the others as its continuation.
+		const uint16_t handle = (uint16_t)(l->handle | (at ? 0x1000 : 0x2000));
+		out->data[0] = (uint8_t)handle;
+		out->data[1] = (uint8_t)(handle >> 8);
+		out->data[2] = (uint8_t)n;
+		out->data[3] = (uint8_t)(n >> 8);
+		for (uint32_t i = 0; i < n; i++)
+			out->data[4 + i] = at + i < 4 ? header[at + i] : message[at + i - 4];
+		out->length = (uint16_t)(n + 4);
+		acl_head = (acl_head + 1) % ACL_QUEUE;
+		at += n;
+	}
+	bt_audio_sent++;
+	bt_audio_last = now_tenths();
+	acl_pump();
+}
+
+static void bt_audio_routine(Kdpc *dpc, void *context, void *arg1, void *arg2)
+{
+	(void)dpc;
+	(void)context;
+	(void)arg1;
+	(void)arg2;
+	bt_audio_queued = 0;
+	BARRIER();
+	while (bt_mail_tail != bt_mail_head) {
+		{
+			// The time between two packets leaving, in microseconds (49.875 ticks each).
+			static uint64_t last_send;
+			const uint64_t now = read_timebase();
+			if (last_send) {
+				const uint32_t gap = (uint32_t)(now - last_send) / 50;
+				if (gap > bt_gap_max)
+					bt_gap_max = gap;
+				if (gap > 16000)
+					bt_gap_late++;
+				if (gap > 30000)
+					bt_gap_very_late++;
+			}
+			last_send = now;
+		}
+		const int32_t index = bt_audio_link;
+		if (index >= 0 && dev_state == DEV_READY && links[index].stage == LK_CONNECTED && links[index].ch[1].state == CH_OPEN)
+			bt_send_audio(&links[index], (uint32_t)index, bt_mail[bt_mail_tail % BT_MAIL], BT_OPUS_BYTES);
+		BARRIER();
+		bt_mail_tail++;
+	}
+}
+
+// The state with the sound's settings, sent once when the sound starts, and every packet type allowed on the link (the faster ones).
+static void bt_setup_routine(Kdpc *dpc, void *context, void *arg1, void *arg2)
+{
+	(void)dpc;
+	(void)context;
+	(void)arg1;
+	(void)arg2;
+	if (bt_audio_link >= 0 && dev_state == DEV_READY) {
+		const Link *const l = &links[bt_audio_link];
+		const uint8_t r[4] = { (uint8_t)l->handle, (uint8_t)(l->handle >> 8), 0x18, 0xCC };
+		hci_send(0x040F, r, 4); // Change Connection Packet Type
+		static const uint8_t none = 0;
+		hci_send(OP_WRITE_SCAN_ENABLE, &none, 1);
+		send_output((uint32_t)bt_audio_link);
+	}
+}
+
+// When the sound stops: the dongle listens for a controller's page again.
+static void bt_scan_routine(Kdpc *dpc, void *context, void *arg1, void *arg2)
+{
+	(void)dpc;
+	(void)context;
+	(void)arg1;
+	(void)arg2;
+	static const uint8_t page_scan = 2;
+	if (dev_state == DEV_READY && bt_audio_link < 0) {
+		bt_scan_off = 0;
+		hci_send(OP_WRITE_SCAN_ENABLE, &page_scan, 1);
+	}
+}
+
+// 512 samples of each ring that is playing, added together.
+static bool bt_mix(int32_t mix[BT_TAKE][2], uint32_t want)
+{
+	uint32_t most = 0;
+	for (uint32_t n = 0; n < RINGS; n++) {
+		const uint32_t fill = rings[n].write - rings[n].read;
+		if (fill > most)
+			most = fill;
+	}
+	if (most < 2 * want)
+		return false;
+	for (uint32_t i = 0; i < BT_TAKE; i++)
+		mix[i][0] = mix[i][1] = 0;
+	for (uint32_t n = 0; n < RINGS; n++) {
+		SoundRing *const r = &rings[n];
+		const uint32_t write = r->write;
+		uint32_t read = r->read, fill = write - read;
+		BARRIER();
+		if (fill > 5 * want) {
+			read = write - 2 * want;
+			fill = 2 * want;
+			r->read = read;
+		}
+		if (!r->primed) {
+			if (fill < want + 256)
+				continue;
+			r->primed = 1;
+		}
+		if (fill <= want + 2) {
+			r->primed = 0;
+			audio_underruns++;
+			continue;
+		}
+		const uint32_t take = fill > 4 * want ? want + 2 : want;
+		for (uint32_t i = 0; i < want; i++) {
+			const int16_t *const sample = r->samples[(read + i * take / want) & RING_MASK];
+			mix[i][0] += sample[0];
+			mix[i][1] += sample[1];
+		}
+		BARRIER();
+		r->read = read + take;
+	}
+	return true;
+}
+
+static uint32_t bt_audio_thread(void *context)
+{
+	(void)context;
+	static int32_t mix[BT_TAKE][2];
+	static int16_t pcm[BT_OPUS_FRAMES * 2];
+	const int size = bt_opus_init();
+	xsdk_plugin_log("audio: the Bluetooth encoder %s (%d)", size > 0 ? "is ready, bytes" : "didn't start", size);
+	if (size <= 0)
+		return 0;
+	{
+		HANDLE kernel = 0;
+		void *address = NULL;
+		if (XexGetModuleHandle("xboxkrnl.exe", &kernel) == 0 && NT_SUCCESS(XexGetProcedureAddress(kernel, 153, &address)) && address) {
+			uint32_t region;
+			__asm__ volatile("mr %0, 13" : "=r"(region));
+			void *const self = (void *)(uintptr_t) * (volatile uint32_t *)(uintptr_t)(region + 0x100);
+			const int32_t before = ((int32_t(*)(void *, int32_t))address)(self, 15);
+			xsdk_plugin_log("audio: the encoder's thread was given the highest priority (it had %d)", (int)before);
+		}
+	}
+	KeInitializeDpc(&bt_audio_dpc, (void *)bt_audio_routine, NULL);
+	bt_audio_dpc.target_processor = usbd_processor;
+	KeInitializeDpc(&bt_setup_dpc, (void *)bt_setup_routine, NULL);
+	bt_setup_dpc.target_processor = usbd_processor;
+	KeInitializeDpc(&bt_scan_dpc, (void *)bt_scan_routine, NULL);
+	bt_scan_dpc.target_processor = usbd_processor;
+	KeInitializeDpc(&link_dpc, (void *)link_routine, NULL);
+	link_dpc.target_processor = usbd_processor;
+	(void)NtCreateEvent(&bt_wake, NULL, SYNCHRONIZATION_EVENT, 0);
+	for (;;) {
+		// Woken by each frame of the sound; with none (or no event) it looks again after 20 ms, or 2 ms of sleep.
+		if (bt_wake) {
+			const int64_t timeout = -(int64_t)20 * 10000;
+			(void)NtWaitForSingleObjectEx(bt_wake, KERNEL_MODE, 0, &timeout);
+		} else {
+			sleep_ms(2);
+		}
+		int32_t found = -1;
+		if (!audio_owner && dev_state == DEV_READY)
+			for (uint32_t i = 0; i < LINK_MAX && found < 0; i++)
+				if (links[i].stage == LK_CONNECTED && links[i].ds5 && links[i].ds5_full && !usb_used[i] && link_audible(&links[i]))
+					found = (int32_t)i;
+		if (found != bt_audio_link) {
+			bt_audio_on = 0;
+			bt_audio_link = found;
+			if (found >= 0) {
+				for (uint32_t i = 0; i < RINGS; i++) {
+					rings[i].read = rings[i].write;
+					rings[i].primed = 0;
+				}
+				BARRIER();
+				bt_audio_on = 1;
+				bt_scan_off = 1;
+				(void)KeInsertQueueDpc(&bt_setup_dpc, NULL, NULL);
+				xsdk_plugin_log("audio: playing over Bluetooth, link %d", (int)found);
+			} else {
+				(void)KeInsertQueueDpc(&bt_scan_dpc, NULL, NULL);
+				xsdk_plugin_log("audio: Bluetooth sound stopped; sent %u, dropped %u, encoder failed %u, slowest %u us, average %u us",
+					(unsigned)bt_audio_sent, (unsigned)bt_audio_dropped, (unsigned)bt_audio_failed, (unsigned)bt_audio_slowest,
+					(unsigned)(bt_audio_timed ? bt_audio_time / bt_audio_timed : 0));
+			}
+		}
+		if (found < 0)
+			continue;
+		{
+			// One line every 20 seconds while it plays: what went out, what was dropped, how the link is.
+			static uint32_t last_stats;
+			const uint32_t now = now_tenths();
+			if (now - last_stats >= 200) {
+				last_stats = now;
+				xsdk_plugin_log("audio: sent %u, dropped %u, encoder failed %u, encoder slowest %u us, average %u us, in the dongle %u; pad's reports %u, longest gap %u us, over 30 ms %u",
+					(unsigned)bt_audio_sent, (unsigned)bt_audio_dropped, (unsigned)bt_audio_failed, (unsigned)bt_audio_slowest,
+					(unsigned)(bt_audio_timed ? bt_audio_time / bt_audio_timed : 0),
+					(unsigned)acl_outstanding, (unsigned)link_reports, (unsigned)link_gap, (unsigned)link_late);
+				xsdk_plugin_log("audio: reports in: full %u (length %u), short %u, others %u (last number %02X, length %u); signal %d, quality %d",
+					(unsigned)hid_full, (unsigned)hid_full_n, (unsigned)hid_short, (unsigned)hid_other, (unsigned)hid_other_id,
+					(unsigned)hid_other_n, (int)link_signal, (int)link_quality);
+				xsdk_plugin_log("audio: packets left %u us apart at most, over 16 ms %u, over 30 ms %u; the rings ran dry %u times, overran %u times",
+					(unsigned)bt_gap_max, (unsigned)bt_gap_late, (unsigned)bt_gap_very_late, (unsigned)audio_underruns,
+					(unsigned)audio_overruns);
+				bt_gap_max = 0;
+				(void)KeInsertQueueDpc(&link_dpc, NULL, NULL);
+				link_gap = 0;
+			}
+		}
+		// A few at most after a delay: what is older than that would only be dropped.
+		for (uint32_t k = 0; k < BT_MAIL && bt_mail_head - bt_mail_tail < BT_MAIL; k++) {
+			const uint32_t want = BT_TAKE;
+			if (!bt_mix(mix, want))
+				break;
+			const uint64_t began = read_timebase();
+			const bool stereo = links[found].headphones != 0;
+			const uint32_t level = stereo ? headphone_level : volume_level;
+			const int32_t gain = (stereo ? headphone_gain : volume_gain)[level <= 10 ? level : 10];
+			for (uint32_t j = 0; j < BT_OPUS_FRAMES; j++) {
+				const uint32_t position = j * want * 256 / BT_OPUS_FRAMES;
+				const uint32_t at = position >> 8, next = at + 1 < want ? at + 1 : at;
+				const int32_t part = (int32_t)(position & 255);
+				int32_t left = mix[at][0] + ((mix[next][0] - mix[at][0]) * part >> 8);
+				int32_t right = mix[at][1] + ((mix[next][1] - mix[at][1]) * part >> 8);
+				// The speaker plays the second channel only: both get the two sides together.
+				if (!stereo)
+					left = right = (left + right) / 2;
+				pcm[2 * j] = (int16_t)clip16(clip16(left) * gain >> 8);
+				pcm[2 * j + 1] = (int16_t)clip16(clip16(right) * gain >> 8);
+			}
+			if (bt_opus_encode(pcm, bt_mail[bt_mail_head % BT_MAIL], BT_OPUS_BYTES, 2) != 0) {
+				bt_audio_failed++;
+				continue;
+			}
+			// In microseconds (49.875 ticks each).
+			const uint32_t took = (uint32_t)(read_timebase() - began) / 50;
+			bt_audio_time += took;
+			bt_audio_timed++;
+			if (took > bt_audio_slowest)
+				bt_audio_slowest = took;
+			BARRIER();
+			bt_mail_head++;
+			if (!bt_audio_queued) {
+				bt_audio_queued = 1;
+				(void)KeInsertQueueDpc(&bt_audio_dpc, NULL, NULL);
+			}
+		}
+	}
+	return 0;
+}
+
 // Which Bluetooth controller answers for this user index: the ones the console has no controller for take the free indexes
 // in order, and a controller that is plugged in or wireless keeps its own. -1 if none.
 static int bluetooth_pad_for(uint32_t user, uint32_t flags)
@@ -3295,7 +4306,8 @@ static int bluetooth_pad_for(uint32_t user, uint32_t flags)
 	}
 	uint32_t seen_pads = 0;
 	for (uint32_t i = 0; i < LINK_MAX; i++) {
-		if (!shared.connected[i])
+		// One bound to the system has its number from the console already: it is not handed a free one as well.
+		if (!shared.connected[i] || vpad_bound[i])
 			continue;
 		if (seen_pads++ == free_before)
 			return (int)i;
@@ -3303,10 +4315,6 @@ static int bluetooth_pad_for(uint32_t user, uint32_t flags)
 	return -1;
 }
 
-static bool primary_active(void);
-static void build_users(uint32_t flags, uint8_t users[4]);
-static void fill_state_from(int pad, void *out);
-static void fill_caps_standard(void *out);
 
 // For a test: the patches stay, and only hand each call on to the console's own function.
 static volatile uint32_t test_passthrough;
@@ -3319,21 +4327,6 @@ static uint32_t hook_get_state(uint32_t user, uint32_t flags, void *out)
 		calls_from_title++;
 	else
 		calls_from_system++;
-	if (user <= 3 && out && primary_active()) {
-		// Player 1 is the primary controller; the others follow it in their order.
-		uint8_t users[4];
-		build_users(flags, users);
-		hook_state_calls[user]++;
-		const uint8_t code = users[user];
-		if (code == 0xFF)
-			return 0x48F;
-		if (code & 0x80) {
-			fill_state_from(code & 0x7F, out);
-			hook_state_served[user]++;
-			return 0;
-		}
-		return original_get_state(code, flags, out);
-	}
 	uint32_t result = original_get_state(user, flags, out);
 	if (result == 0 && is_ghost_user(user))
 		result = 0x48F;
@@ -3409,20 +4402,6 @@ static uint32_t hook_get_caps(uint32_t user, uint32_t flags, void *out)
 {
 	if (test_passthrough)
 		return original_get_caps(user, flags, out);
-	if (user <= 3 && out && primary_active()) {
-		uint8_t users[4];
-		build_users(flags, users);
-		hook_caps_calls[user]++;
-		const uint8_t code = users[user];
-		if (code == 0xFF)
-			return 0x48F;
-		if (code & 0x80) {
-			fill_caps_standard(out);
-			hook_caps_served[user]++;
-			return 0;
-		}
-		return original_get_caps(code, flags, out);
-	}
 	uint32_t result = original_get_caps(user, flags, out);
 	hook_caps_calls[user > 3 ? 4 : user]++;
 	if (result == 0 && is_ghost_user(user))
@@ -3595,25 +4574,6 @@ static void kick_rumble(void)
 
 static uint32_t hook_set_state(uint32_t user, uint32_t flags, void *vibration, uint32_t a, uint32_t b, uint32_t c)
 {
-	if (user <= 3 && primary_active()) {
-		uint8_t users[4];
-		build_users(0, users);
-		vpad_set_calls++;
-		const uint8_t code = users[user];
-		if (code == 0xFF)
-			return 0x48F;
-		if (code & 0x80) {
-			if (vibration) {
-				const uint8_t *const v = vibration;
-				shared.rumble[code & 0x7F][0] = v[0];
-				shared.rumble[code & 0x7F][1] = v[2];
-				vpad_set_served++;
-				kick_rumble();
-			}
-			return 0;
-		}
-		return original_set_state(code, flags, vibration, a, b, c);
-	}
 	const uint32_t result = original_set_state(user, flags, vibration, a, b, c);
 	vpad_set_calls++;
 	const uint32_t wanted = (user & 0xFF) == 0xFF ? 0 : user;
@@ -3639,8 +4599,6 @@ static uint32_t hook_set_state(uint32_t user, uint32_t flags, void *vibration, u
 }
 
 
-// ---- player 1: with a primary controller, the users are in this order: the primary, then the controllers the console has, then the
-// other Bluetooth ones. users[u] is 0xFF for none, a wired controller's own index, or 0x80 | a Bluetooth pad's index.
 static bool is_virtual_user(uint32_t user)
 {
 	for (uint32_t i = 0; i < LINK_MAX; i++)
@@ -3655,56 +4613,6 @@ static bool is_ghost_user(uint32_t user)
 		if (vpad_bound[i] && !shared.connected[i] && vpad_user[i] == user)
 			return true;
 	return false;
-}
-
-static bool primary_active(void)
-{
-	return games_flag && shared.primary < LINK_MAX && shared.connected[shared.primary];
-}
-
-static void build_users(uint32_t flags, uint8_t users[4])
-{
-	uint32_t next = 0;
-	for (uint32_t u = 0; u < 4; u++)
-		users[u] = 0xFF;
-	const uint32_t primary = shared.primary;
-	if (primary < LINK_MAX)
-		users[next++] = (uint8_t)(0x80 | primary);
-	for (uint32_t w = 0; w < 4 && next < 4; w++) {
-		uint32_t scratch[8];
-		if (original_get_state(w, flags, scratch) != 0)
-			continue;
-		bool virtual_pad = false;
-		for (uint32_t i = 0; i < LINK_MAX; i++)
-			if (vpad_bound[i] && vpad_user[i] == w)
-				virtual_pad = true;
-		if (!virtual_pad)
-			users[next++] = (uint8_t)w;
-	}
-	for (uint32_t i = 0; i < LINK_MAX && next < 4; i++)
-		if (shared.connected[i] && i != primary)
-			users[next++] = (uint8_t)(0x80 | i);
-}
-
-static void fill_state_from(int pad, void *out)
-{
-	struct {
-		uint32_t packet;
-		Gamepad g;
-	} *const state = out;
-	gamepad_from_report((uint32_t)pad, &state->g);
-	state->packet = shared.sequence;
-	if (ui_active())
-		clear_gamepad(out);
-}
-
-static void fill_caps_standard(void *out)
-{
-	uint8_t *const c = out;
-	for (uint32_t k = 0; k < 20; k++)
-		c[k] = 0;
-	c[0] = 1;
-	c[1] = 1;
 }
 
 // A function the HID driver has already hooked begins with its jump (lis r0; ori r0; mtctr r0; bctr): the four are copied into the
@@ -3739,8 +4647,23 @@ static uint32_t xam_thread(void *context)
 {
 	(void)context;
 	uint32_t down_ticks[LINK_MAX] = { 0 }, since_guide[LINK_MAX] = { 1000, 1000, 1000, 1000 };
+	uint32_t ticks = 0, shown_users = 0xFFFFFFFFu;
 	for (;;) {
 		sleep_ms(10);
+		// Which player numbers have a controller, noted when that changes: two controllers given one number show as one. Not asked
+		// while a system menu is up.
+		if (++ticks % 100 == 0 && original_get_state && !(xam_is_ui_active && xam_is_ui_active())) {
+			uint32_t users = 0;
+			for (uint32_t u = 0; u < 4; u++) {
+				uint32_t scratch[8];
+				if (original_get_state(u, 0, scratch) == 0)
+					users |= 1u << u;
+			}
+			if (users != shown_users) {
+				shown_users = users;
+				xsdk_plugin_log("bluetooth: player numbers with a controller, one bit each: %X", (unsigned)users);
+			}
+		}
 		for (uint32_t i = 0; i < LINK_MAX; i++) {
 			const bool want = games_flag && shared.connected[i];
 			if (want && !vpad_bound[i]) {
@@ -3751,6 +4674,8 @@ static uint32_t xam_thread(void *context)
 				vpad_bound[i] = 1;
 				vpad_binds++;
 				xsdk_plugin_log("bluetooth: the controller was bound to the system as user %u (result %d)", (unsigned)vpad_user[i], result);
+				// Its player lights.
+				kick_rumble();
 			} else if (!games_flag && vpad_bound[i]) {
 				vpad_bound[i] = 0;
 				shared.rumble[i][0] = shared.rumble[i][1] = 0;
@@ -4402,6 +5327,13 @@ static void write_status(const char *state_text)
 		n = append(status_text, n, sizeof status_text, "failure=");
 		n = append(status_text, n, sizeof status_text, pair_failure);
 		n = append(status_text, n, sizeof status_text, "\n");
+		if (failure_has) {
+			char address[18];
+			put_address(address, failure_address);
+			n = append(status_text, n, sizeof status_text, "failure_for=");
+			n = append(status_text, n, sizeof status_text, address);
+			n = append(status_text, n, sizeof status_text, "\n");
+		}
 	}
 	status_length = n;
 	if (strcmp(status_text, last_status) != 0) {
@@ -4499,6 +5431,34 @@ void plugin_main(HANDLE module)
 	driver.remove_device = on_remove_device;
 	driver.match = on_match;
 	driver.after_add = NULL;
+	audio_wanted = !file_exists(NOAUDIO_PATH);
+	if (audio_wanted) {
+		// UsbdQueueIsochTransfer (ordinal 895), only where and as it was read.
+		HANDLE kernel = 0;
+		void *address = NULL;
+		if (XexGetModuleHandle("xboxkrnl.exe", &kernel) == 0 && NT_SUCCESS(XexGetProcedureAddress(kernel, 895, &address)) &&
+			(uintptr_t)address == 0x800D82C0u && *(const uint32_t *)address == 0x89430008u)
+			queue_isoch = (void (*)(void *, IsoTransfer *, const uint16_t *))address;
+		xsdk_plugin_log("audio: on; the kernel's function %s", queue_isoch ? "is as expected" : "isn't as expected, so nothing will play");
+		// To find which half of the sound a freeze comes from: either can be left out by a file beside the XEX.
+		if (queue_isoch && !file_exists(FOLDER "bluetooth_nocapture.txt")) {
+			install_audio_capture();
+			// The sound over Bluetooth, for a DualSense: a thread of its own; a file beside the XEX leaves it out.
+			if (file_exists(FOLDER "bluetooth_nobtaudio.txt")) {
+				xsdk_plugin_log("audio: test: no sound over Bluetooth");
+			} else {
+				HANDLE thread;
+				uint32_t thread_id;
+				(void)ExCreateThread(&thread, 0x10000, &thread_id, NULL, (void *)bt_audio_thread, NULL, 0x10000002u);
+			}
+		} else if (queue_isoch)
+			xsdk_plugin_log("audio: test: the console's sound is not captured");
+		if (file_exists(FOLDER "bluetooth_nostream.txt")) {
+			queue_isoch = NULL;
+			xsdk_plugin_log("audio: test: nothing is streamed to a controller");
+		}
+	}
+	head_allowed = audio_wanted;
 	if (!run_on_usbd(do_link, 2000)) {
 		// The DPC may still come and use the entry: stay loaded.
 		xsdk_plugin_log("bluetooth: the link didn't run on Usbd's DPC in time; staying loaded without touching anything");
@@ -4507,7 +5467,6 @@ void plugin_main(HANDLE module)
 	}
 	find_rescan();
 	audio_probe = file_exists(AUDIOPROBE_PATH);
-	audio_wanted = !file_exists(NOAUDIO_PATH);
 	speaker_on = file_exists(SPEAKER_PATH);
 	lights_read();
 	{
@@ -4527,25 +5486,13 @@ void plugin_main(HANDLE module)
 			headphone_level = level;
 		}
 	}
-	uint32_t saved_volume = volume_level, saved_headphone = headphone_level;
-	if (audio_wanted) {
-		// UsbdQueueIsochTransfer (ordinal 895), only where and as it was read.
-		HANDLE kernel = 0;
-		void *address = NULL;
-		if (XexGetModuleHandle("xboxkrnl.exe", &kernel) == 0 && NT_SUCCESS(XexGetProcedureAddress(kernel, 895, &address)) &&
-			(uintptr_t)address == 0x800D82C0u && *(const uint32_t *)address == 0x89430008u)
-			queue_isoch = (void (*)(void *, IsoTransfer *, const uint16_t *))address;
-		xsdk_plugin_log("audio: on; the kernel's function %s", queue_isoch ? "is as expected" : "isn't as expected, so nothing will play");
-		// To find which half of the sound a freeze comes from: either can be left out by a file beside the XEX.
-		if (queue_isoch && !file_exists(FOLDER "bluetooth_nocapture.txt"))
-			install_audio_capture();
-		else if (queue_isoch)
-			xsdk_plugin_log("audio: test: the console's sound is not captured");
-		if (file_exists(FOLDER "bluetooth_nostream.txt")) {
-			queue_isoch = NULL;
-			xsdk_plugin_log("audio: test: nothing is streamed to a controller");
-		}
+	{
+		char text[8];
+		const int got = read_file(HEADSET_VOLUME_PATH, text, sizeof text);
+		if (got > 0 && text[0] >= '0' && text[0] <= '9')
+			head_level = got > 1 && text[0] == '1' && text[1] == '0' ? 10u : (uint32_t)(text[0] - '0');
 	}
+	uint32_t saved_volume = volume_level, saved_headphone = headphone_level, saved_headset = head_level;
 	if (audio_probe) {
 		// Where the kernel's USB functions are, so that their code can be read through the dump file.
 		static const uint16_t ordinals[] = { 740, 741, 744, 747, 748, 750, 892, 895 };
@@ -4592,7 +5539,7 @@ void plugin_main(HANDLE module)
 		// While a pad plays, every ten seconds: how the stream is doing.
 		if (verbose_log && polls % 100 == 0) {
 			const UsbPad *const owner = audio_owner;
-			if (owner)
+			if (owner && (const void *)owner != &head)
 				xsdk_plugin_log("audio: transfers %u, errors %u, ran dry %u, frames dropped %u", (unsigned)owner->audio_completed,
 					(unsigned)owner->audio_bad, (unsigned)audio_underruns, (unsigned)audio_overruns);
 		}
@@ -4709,6 +5656,11 @@ void plugin_main(HANDLE module)
 			saved_headphone = headphone_level;
 			const char text[2] = { saved_headphone == 10 ? '1' : (char)('0' + saved_headphone), '0' };
 			(void)write_file(HEADPHONE_VOLUME_PATH, text, saved_headphone == 10 ? 2 : 1);
+		}
+		if (polls % 20 == 0 && head_level != saved_headset) {
+			saved_headset = head_level;
+			const char text[2] = { saved_headset == 10 ? '1' : (char)('0' + saved_headset), '0' };
+			(void)write_file(HEADSET_VOLUME_PATH, text, saved_headset == 10 ? 2 : 1);
 		}
 		if (!healthy && polls >= HEALTHY_POLLS && state != DEV_CLAIMING && state != DEV_FAILED) {
 			healthy = true;
@@ -4841,6 +5793,26 @@ void plugin_main(HANDLE module)
 				xsdk_plugin_log("bluetooth: a pairing was asked for, but not possible (%s)", dev_state_names[state]);
 			}
 		}
+		// A pad that was asked to connect while it was on a cable: once the cable is out, the connection is tried.
+		if (wait_state && polls % 10 == 4 && state == DEV_READY) {
+			if (wait_state == 1 && !cable_holds(wait_address)) {
+				wait_state = 2;
+				wait_next = polls;
+				xsdk_plugin_log("bluetooth: the cable is out: connecting to the pad that was asked for");
+			}
+			if (wait_state == 2 && polls >= wait_next) {
+				const Link *const started = link_by_address(wait_address);
+				if (wait_tries >= 8 || (started && started->stage != LK_FREE)) {
+					wait_state = 0;
+				} else {
+					wait_tries++;
+					wait_next = polls + 40;
+					for (uint32_t i = 0; i < 6; i++)
+						pair_address[i] = wait_address[i];
+					(void)run_on_usbd(do_pair_start, 2000);
+				}
+			}
+		}
 		if (keys_dirty) {
 			keys_dirty = 0;
 			keys_save();
@@ -4900,8 +5872,6 @@ void plugin_main(HANDLE module)
 		// first game controller that answers; the one that connects becomes player 1.
 		if (polls % 10 == 7) {
 			auto_flag = enabled_flag && file_exists(AUTO_PATH);
-			if (!auto_flag)
-				shared.primary = 0xFF;
 		}
 		// A finished search is looked at once, before the next one can start: a game controller in it is connected to.
 		if (scan_state != SCAN_DONE)

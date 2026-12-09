@@ -9,6 +9,7 @@ The MIT licence in `LICENSE` covers the Metrodash code. It does not cover the th
 | zlib 1.3.1 (unpacking part) | `src/dash/zlib/` | zlib licence, in `zlib.h` |
 | stb_image, stb_truetype | `src/dash/stb_*.h` | public domain or MIT, in each file |
 | Selawik font | `assets/fonts/` | SIL Open Font Licence, see `licenses/` |
+| Opus (CELT part of libopus 1.5.2), https://opus-codec.org | `src/plugins/opus/`, linked into `bluetooth.xex` | BSD 3-clause, see `licenses/` and `src/plugins/opus/COPYING` |
 
 The sound effects in `assets/sounds/` are recordings of interface sounds.
 

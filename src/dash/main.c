@@ -27,6 +27,7 @@
 
 #include "dash_shaders.h"
 #include "video.h"
+#include "discdlc.h"
 #include "fileops.h"
 #include "font.h"
 #include "fsx.h"
@@ -794,8 +795,10 @@ typedef struct {
 static BtLink bt_links[4];
 static int bt_link_count;
 static char bt_failure[96];
+// The address of the controller that the failure is about, as the plugin says it ("" if it doesn't).
+static char bt_failure_for[18];
 static uint32_t bt_pads_address;
-// Auto-connect: the plugin searches by itself, pairs with any game controller it finds and makes it player 1. A file is the switch.
+// Auto-connect: the plugin searches by itself, pairs with any game controller it finds. A file is the switch.
 static bool bt_auto;
 // The setting for a DualSense's speaker: a file, off unless it is there.
 static bool ds_speaker;
@@ -1115,6 +1118,14 @@ static void bt_poll(void)
 			bt_failure[n++] = *c;
 		bt_failure[n] = 0;
 	}
+	bt_failure_for[0] = 0;
+	const char *const failure_for = bt_failure[0] ? strstr(text, "failure_for=") : NULL;
+	if (failure_for) {
+		size_t n = 0;
+		for (const char *c = failure_for + 12; *c && *c != '\n' && *c != '\r' && n + 1 < sizeof bt_failure_for; c++)
+			bt_failure_for[n++] = *c;
+		bt_failure_for[n] = 0;
+	}
 }
 
 // A search is asked for: the plugin starts the inquiry, and the status file fills as the devices answer.
@@ -1268,12 +1279,54 @@ static bool bt_found_is_linked(int d)
 	return false;
 }
 
-// The row's device in the search's list, or -1 if the row is a controller that's linked.
+// Whether a Sony pad's id (twelve digits) and an address with colons are the same.
+static bool bt_same_pad(const char *id, const char *address)
+{
+	int n = 0;
+	for (const char *c = address; *c; c++) {
+		if (*c == ':')
+			continue;
+		const char a = *c >= 'a' && *c <= 'z' ? (char)(*c - 32) : *c;
+		if (n >= 12 || id[n] != a)
+			return false;
+		n++;
+	}
+	return n == 12;
+}
+
+// The pads plugged in by a cable that the list shows a row of: those that aren't a row already (connected, or found by the search).
+// Pressing A on one asks for it to connect by Bluetooth once the cable is out.
+static int bt_usb_rows(int *which, int max)
+{
+	int count = 0;
+	for (int i = 0; i < sony_count && count < max; i++) {
+		if (!sony_pads[i].usb)
+			continue;
+		bool listed = false;
+		for (int k = 0; k < bt_link_count; k++)
+			listed = listed || bt_same_pad(sony_pads[i].id, bt_links[k].address);
+		for (int d = 0; d < bt_dev_count; d++)
+			listed = listed || bt_same_pad(sony_pads[i].id, bt_devs[d].address);
+		if (!listed)
+			which[count++] = i;
+	}
+	return count;
+}
+
+// The address of a pad, with colons.
+static void bt_pad_address(const SonyPad *pad, char *out, size_t bytes)
+{
+	snprintf(out, bytes, "%.2s:%.2s:%.2s:%.2s:%.2s:%.2s", pad->id, pad->id + 2, pad->id + 4, pad->id + 6, pad->id + 8, pad->id + 10);
+}
+
+// The row's device in the search's list, or -1 if the row is a controller that's linked (or a pad on a cable, see bt_usb_rows).
 static int bt_row_device(int row)
 {
-	if (row < bt_link_count)
+	int usb[4];
+	const int usb_count = bt_usb_rows(usb, 4);
+	if (row < bt_link_count + usb_count)
 		return -1;
-	int skip = row - bt_link_count;
+	int skip = row - bt_link_count - usb_count;
 	for (int d = 0; d < bt_dev_count; d++) {
 		if (bt_found_is_linked(d))
 			continue;
@@ -1393,6 +1446,8 @@ static void debuglink_start(void)
 // another, a few frames each, as fast hands would.
 static bool remote_on;
 static uint32_t remote_launch;
+// "addons <title ID in hex>": the add-on content on the disc of a game that is installed already is added.
+static uint32_t remote_addons;
 
 // Restarts the console after that many seconds, whatever else is going on: so that a test of the Guide from the PC ends
 // by itself even if it leaves the screen stuck and the network deaf.
@@ -1462,6 +1517,10 @@ static void remote_poll(INPUT_GAMEPAD *pad)
 	xsdk_log_write("remote: %s", text);
 	if (!strncmp(text, "launch ", 7)) {
 		remote_launch = (uint32_t)strtoul(text + 7, NULL, 16);
+		return;
+	}
+	if (!strncmp(text, "addons ", 7)) {
+		remote_addons = (uint32_t)strtoul(text + 7, NULL, 16);
 		return;
 	}
 	if (!strcmp(text, "reboot")) {
@@ -5404,6 +5463,19 @@ static void fly_set(FlyItem *item, const char *label, const char *value, const c
 	item->full = NULL;
 }
 
+// A value that ends in "ing" has its dots animated: this ends it with a mark, and the row draws one, two or three dots after the word
+// (the word keeps its place; the dots are room that is always there).
+enum { FLY_DOTS_MARK = 2 };
+
+static void fly_dots(char *value, size_t bytes)
+{
+	const size_t n = strlen(value);
+	if (n >= 4 && n + 1 < bytes && value[n - 3] == 'i' && value[n - 2] == 'n' && value[n - 1] == 'g') {
+		value[n] = FLY_DOTS_MARK;
+		value[n + 1] = 0;
+	}
+}
+
 enum { FLY_MAX = 72 };
 
 // ---- choosing a picture for a game's launch screen, from any drive
@@ -5979,6 +6051,103 @@ static bool god_copy_tree(const char *from, const char *to, uint8_t *buffer, int
 	return ok;
 }
 
+static bool file64_open(const char *path, HANDLE *handle, uint64_t *size);
+
+// The add-on content a disc carries (discdlc.h) is installed after its game: 1 while that goes on, 2 if it stopped short, which
+// leaves the game installed and the packages already written.
+static volatile int addons_state;
+
+// Installs what the package's disc carries and the hard drive hasn't. A file that is there already is left alone. Returns 0 (added
+// says how many were written), -1 with message set, or -2 if cancelled.
+static int addons_install(const char *package, volatile uint64_t *total, volatile uint64_t *done, const volatile bool *cancel,
+	char *message, int message_bytes, int *added)
+{
+	*added = 0;
+	char data[260];
+	if (snprintf(data, sizeof data, "%s.data", package) >= (int)sizeof data || !is_dir_path(data))
+		return 0;
+	DiscDlcList *const list = malloc(sizeof *list);
+	if (!list) {
+		snprintf(message, (size_t)message_bytes, "Out of memory");
+		return -1;
+	}
+	if (!discdlc_list(data, list)) {
+		// Not the layout that is known: the game is installed, and nothing is claimed about add-ons.
+		xsdk_log_write("install: no disc file system could be read in %s", data);
+		free(list);
+		return 0;
+	}
+	uint64_t missing = 0;
+	for (int i = 0; i < list->count; i++) {
+		char path[160];
+		snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%s", list->files[i].relative);
+		HANDLE handle;
+		uint64_t size = 0;
+		if (file64_open(path, &handle, &size)) {
+			NtClose(handle);
+			// One that is there is not written over, whatever its size.
+			list->files[i].relative[0] = 0;
+		} else {
+			missing += list->files[i].bytes;
+		}
+	}
+	int result = 0;
+	if (missing) {
+		*done = 0;
+		*total = missing;
+		god_started = time(NULL);
+		addons_state = 1;
+		make_folder("hdd:/Content");
+		make_folder("hdd:/Content/0000000000000000");
+	}
+	for (int i = 0; result == 0 && i < list->count; i++) {
+		const DiscDlcFile *const file = &list->files[i];
+		if (!file->relative[0])
+			continue;
+		char path[160];
+		snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%.8s", file->relative);
+		make_folder(path);
+		snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%.17s", file->relative);
+		make_folder(path);
+		snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%s", file->relative);
+		xsdk_log_write("install: add-on %s (%llu bytes)", file->relative, (unsigned long long)file->bytes);
+		result = discdlc_extract(data, file, path, done, cancel, message, message_bytes);
+		if (result != 0)
+			(void)unlink(path);
+		else
+			(*added)++;
+	}
+	xsdk_log_write("install: %d add-on packages written, result %d", *added, result);
+	addons_state = result != 0 ? 2 : 0;
+	free(list);
+	return result;
+}
+
+// The same for every game package of a title that has just been copied.
+static int addons_install_title(uint32_t title_id)
+{
+	char folder[96];
+	snprintf(folder, sizeof folder, "hdd:/Content/0000000000000000/%08X/00007000", (unsigned)title_id);
+	DIR *const dir = opendir(folder);
+	if (!dir)
+		return 0;
+	int result = 0;
+	struct dirent *entry;
+	while (result == 0 && (entry = readdir(dir)) != NULL) {
+		char package[200];
+		if (entry->d_name[0] == '.' || snprintf(package, sizeof package, "%s/%.42s", folder, entry->d_name) >= (int)sizeof package ||
+			is_dir_path(package))
+			continue;
+		char reason[64] = "";
+		int added = 0;
+		result = addons_install(package, &god_total, &god_done, &god_cancel, reason, sizeof reason, &added);
+		if (result == -1)
+			snprintf(god_message, sizeof god_message, "Game installed. Add-ons: %.60s", reason);
+	}
+	closedir(dir);
+	return result;
+}
+
 static void *god_copy_thread(void *argument)
 {
 	(void)argument;
@@ -6013,7 +6182,8 @@ static void *god_copy_thread(void *argument)
 	god_made = NULL;
 	xsdk_log_write("install: %s (%llu of %llu bytes)", ok ? "done" : god_cancel ? "cancelled" : "failed",
 		(unsigned long long)god_done, (unsigned long long)god_total);
-	god_state = ok ? GOD_DONE : god_cancel ? GOD_CANCELLED : GOD_FAILED;
+	const int addons = ok ? addons_install_title(pkg.title_id) : 0;
+	god_state = ok ? addons == 0 ? GOD_DONE : addons == -2 ? GOD_CANCELLED : GOD_FAILED : god_cancel ? GOD_CANCELLED : GOD_FAILED;
 	return NULL;
 }
 
@@ -6023,6 +6193,7 @@ static void god_install_begin(void)
 	if (god_state == GOD_COPYING)
 		return;
 	god_cancel = false;
+	addons_state = 0;
 	god_done = 0;
 	god_total = tree_bytes(cur_pkg.path, 0);
 	god_started = time(NULL);
@@ -6636,7 +6807,17 @@ static void *iso_convert_thread(void *argument)
 			snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/00007000/%08X", (unsigned)title, (unsigned)media);
 			struct stat there;
 			if (stat(package, &there) == 0) {
-				snprintf(god_message, sizeof god_message, "Already installed: delete it first");
+				// A game installed before its disc's add-ons were: they are what is added now.
+				char reason[64] = "";
+				int added = 0;
+				result = addons_install(package, &iso_progress.total, &iso_progress.done, &iso_progress.cancel, reason, sizeof reason,
+					&added);
+				if (result == -1) {
+					snprintf(god_message, sizeof god_message, "Game installed. Add-ons: %.60s", reason);
+				} else if (result == 0 && added == 0) {
+					snprintf(god_message, sizeof god_message, "Already installed: delete it first");
+					result = -1;
+				}
 				goto out;
 			}
 		}
@@ -6650,6 +6831,16 @@ static void *iso_convert_thread(void *argument)
 			snprintf(god_message, sizeof god_message, "%s", iso_progress.message);
 	}
 out:
+	// A disc image or a zip that has just become its package: its add-ons follow (an installed one's were done above).
+	if (result == 0 && (item.zip || iso_progress.started)) {
+		char package[200], reason[64] = "";
+		int added = 0;
+		snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/00007000/%08X", (unsigned)iso_progress.title_id,
+			(unsigned)iso_progress.media_id);
+		result = addons_install(package, &iso_progress.total, &iso_progress.done, &iso_progress.cancel, reason, sizeof reason, &added);
+		if (result == -1)
+			snprintf(god_message, sizeof god_message, "Game installed. Add-ons: %.60s", reason);
+	}
 	for (int p = 0; p < files.count; p++)
 		NtClose(files.handle[p]);
 	god_state = result == 0 ? GOD_DONE : result == -2 ? GOD_CANCELLED : GOD_FAILED;
@@ -6661,6 +6852,7 @@ static void iso_install_begin(void)
 	if (god_state == GOD_COPYING)
 		return;
 	god_cancel = false;
+	addons_state = 0;
 	memset((void *)&iso_progress, 0, sizeof iso_progress);
 	god_started = time(NULL);
 	god_state = GOD_COPYING;
@@ -6816,9 +7008,35 @@ static void queue_begin(void)
 	queue_start_head();
 }
 
+static void *addons_only_thread(void *argument)
+{
+	const int result = addons_install_title((uint32_t)(uintptr_t)argument);
+	if (result == 0)
+		snprintf(god_message, sizeof god_message, "Add-on content installed.");
+	god_state = result == 0 ? GOD_DONE : result == -2 ? GOD_CANCELLED : GOD_FAILED;
+	return NULL;
+}
+
 // Every frame: when the install in progress has ended, the next in the queue starts.
 static void queue_pump(void)
 {
+	if (remote_addons && !install_busy()) {
+		const uint32_t title_id = remote_addons;
+		remote_addons = 0;
+		snprintf(cur_name, sizeof cur_name, "Add-on content");
+		snprintf(cur_full, sizeof cur_full, "Add-on content");
+		install_kind = 0;
+		god_cancel = false;
+		addons_state = 0;
+		god_message[0] = 0;
+		god_total = god_done = 0;
+		god_state = GOD_COPYING;
+		pthread_t thread;
+		if (pthread_create(&thread, NULL, addons_only_thread, (void *)(uintptr_t)title_id) == 0)
+			(void)pthread_detach(thread);
+		else
+			god_state = GOD_FAILED;
+	}
 	if (!queue_running || god_state == GOD_COPYING)
 		return;
 	const int state = god_state;
@@ -6828,6 +7046,9 @@ static void queue_pump(void)
 	}
 	else if (state == GOD_FAILED)
 		queue_failed++;
+	// The game is there even when its add-ons stopped short.
+	if (state != GOD_DONE && addons_state == 2)
+		games_forget();
 	if (queue_count > 0) {
 		for (int j = 0; j + 1 < queue_count; j++)
 			queue[j] = queue[j + 1];
@@ -7227,23 +7448,48 @@ static int fly_items(int cat, FlyItem *out, bool pad_connected, bool confirming)
 			snprintf(value, sizeof value, "%s", !strcmp(bt_links[i].stage, "connected") ? "Connected" : bt_links[i].stage);
 			if (value[0] >= 'a' && value[0] <= 'z')
 				value[0] = (char)(value[0] - 32);
+			fly_dots(value, sizeof value);
 			fly_set(&out[n], label, value, "", 0, ICON_CONTROLLER);
 		}
-		// Then what the search found, and A pairs with it.
+		// The pads on a cable come next: A on one connects it by Bluetooth once the cable is out.
+		bool failure_shown = false;
+		int usb[4];
+		const int usb_count = bt_usb_rows(usb, 4);
+		for (int u = 0; u < usb_count && n < 12; u++) {
+			const SonyPad *const pad = &sony_pads[usb[u]];
+			char label[40], address[18], value[72];
+			pad_name(pad, label, sizeof label);
+			bt_pad_address(pad, address, sizeof address);
+			const bool failed = bt_failure[0] && !strcmp(bt_failure_for, address);
+			failure_shown = failure_shown || failed;
+			snprintf(value, sizeof value, "%.60s", failed ? bt_failure : "USB");
+			fly_dots(value, sizeof value);
+			fly_set(&out[n++], label, value, "", 0, ICON_CONTROLLER);
+		}
+		// Then what the search found, and A pairs with it. Why the last try with one failed is said at the right of its row.
 		for (int i = 0; i < bt_dev_count && n < 12; i++) {
 			if (bt_found_is_linked(i))
 				continue;
-			char label[64];
+			char label[64], value[72];
 			snprintf(label, sizeof label, "%.40s", bt_devs[i].name[0] ? bt_devs[i].name : bt_devs[i].address);
-			fly_set(&out[n++], label, bt_device_kind(&bt_devs[i]), "", 0, bt_is_gamepad(bt_devs[i].class_of_device) ? ICON_CONTROLLER : ICON_BLUETOOTH);
+			const bool failed = bt_failure[0] && !strcmp(bt_failure_for, bt_devs[i].address);
+			failure_shown = failure_shown || failed;
+			snprintf(value, sizeof value, "%.60s", failed ? bt_failure : bt_device_kind(&bt_devs[i]));
+			fly_dots(value, sizeof value);
+			fly_set(&out[n++], label, value, "", 0, bt_is_gamepad(bt_devs[i].class_of_device) ? ICON_CONTROLLER : ICON_BLUETOOTH);
+		}
+		// A controller that failed and isn't in the list (it stopped answering the search): its own row, with the address.
+		if (bt_failure[0] && !failure_shown && n < 12) {
+			char value[72];
+			snprintf(value, sizeof value, "%.60s", bt_failure);
+			fly_dots(value, sizeof value);
+			fly_set(&out[n++], bt_failure_for[0] ? bt_failure_for : "Bluetooth", value, "", 0, ICON_CONTROLLER);
 		}
 		const bool busy = !strcmp(bt_scan, "searching") || !strcmp(bt_scan, "naming");
 		if (n == 0) {
 			fly_set(&out[0], busy ? "Looking for controllers" : "Nothing found: is it in pairing mode?", "", "", 0, -1);
 			n = 1;
 		}
-		if (bt_failure[0])
-			fly_set(&out[n++], bt_failure, "", "", 0, -1);
 		return n;
 	}
 	case 17: {
@@ -7320,7 +7566,7 @@ fly_set(&out[0], "Reboot now", "", "Restarts the console. Anything open is close
 			else if (!item.iso && god_pkgs[i].discs > 1)
 				snprintf(extra, sizeof extra, "  %d discs", god_pkgs[i].discs);
 			if (at == 0 && queue_running)
-				snprintf(value, sizeof value, "Installing");
+				snprintf(value, sizeof value, "Installing%c", FLY_DOTS_MARK);
 			else if (at >= 0)
 				snprintf(value, sizeof value, "%s  Queued %d", item.zip ? "ZIP" : item.iso ? "ISO" : "GOD", queue_running ? at : at + 1);
 			else
@@ -8733,8 +8979,25 @@ static void draw_flyout_rows(const FlyItem *items, int first, int shown, int cho
 			icon_draw(items[i].icon, x0 + PAD, row + (FLYOUT_ROW - ICON_PX) / 2, ICON_PX, ICON_PX, ink);
 			tx += ICON_PX + 13;
 		}
-		const int32_t vw = font_width_scaled(FONT_SMALL, FLYOUT_TEXT, items[i].value);
-		const int32_t room = x0 + w - PAD - tx - (items[i].value[0] ? vw + 16 : 0);
+		// The value, and its animated dots if it has them: the width is that of the word with all three, so that the word stays still.
+		char value_text[80];
+		snprintf(value_text, sizeof value_text, "%s", items[i].value);
+		const size_t value_len = strlen(value_text);
+		const bool dotted = value_len > 0 && value_text[value_len - 1] == FLY_DOTS_MARK;
+		int32_t vw;
+		if (dotted) {
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			const int phase = (int)(((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000) / 350 % 3);
+			value_text[value_len - 1] = 0;
+			char widest[80];
+			snprintf(widest, sizeof widest, "%s...", value_text);
+			vw = font_width_scaled(FONT_SMALL, FLYOUT_TEXT, widest);
+			snprintf(value_text + value_len - 1, sizeof value_text - value_len + 1, "%s", phase == 0 ? "." : phase == 1 ? ".." : "...");
+		} else {
+			vw = font_width_scaled(FONT_SMALL, FLYOUT_TEXT, value_text);
+		}
+		const int32_t room = x0 + w - PAD - tx - (value_text[0] ? vw + 16 : 0);
 		// The chosen label's top is set so that its baseline is the others', row + 32.
 		if (on) {
 			txt_scrolling(tx, row + 2, 2, ink, items[i].full ? items[i].full : items[i].label, room);
@@ -8744,9 +9007,9 @@ static void draw_flyout_rows(const FlyItem *items, int first, int shown, int cho
 			fit_px(FONT_MEDIUM, items[i].label, (int32_t)((float)room / FLYOUT_TEXT), fitted, sizeof fitted);
 			txt_scaled(tx, row + 32, FONT_MEDIUM, FLYOUT_TEXT, ink, fitted);
 		}
-		if (items[i].value[0])
+		if (value_text[0])
 			txt_scaled(x0 + w - PAD - vw, row + 29, FONT_SMALL, FLYOUT_TEXT,
-				on ? 0xFFFFFFFF : mix_color(theme.row_text, COLOR_ROW_BG, 0.4f), items[i].value);
+				on ? 0xFFFFFFFF : mix_color(theme.row_text, COLOR_ROW_BG, 0.4f), value_text);
 	}
 	scroll_zoom = 1.0f;
 	clip_end();
@@ -8872,10 +9135,13 @@ static void draw_popup(void)
 		if (state == GOD_COPYING && install_kind && iso_progress.total == 0) {
 			snprintf(line, sizeof line, "Reading the disc image...");
 		} else if (state == GOD_COPYING && !god_cancel) {
-			snprintf(line, sizeof line, "%u of %u MB   %u%%   %u MB/s", mb_done, mb_total, (unsigned)(done * 100 / total),
+			snprintf(line, sizeof line, "%s%u of %u MB   %u%%   %u MB/s", addons_state == 1 ? "Add-on content: " : "", mb_done, mb_total,
+				(unsigned)(done * 100 / total),
 				elapsed > 0 ? (unsigned)(mb_done / (unsigned)elapsed) : 0u);
 		} else if (god_cancel && state == GOD_COPYING) {
 			snprintf(line, sizeof line, "Cancelling, and taking away what was copied...");
+		} else if (state == GOD_CANCELLED && addons_state == 2) {
+			snprintf(line, sizeof line, "Cancelled. The game is installed, but not all its add-ons.");
 		} else if (state == GOD_CANCELLED && queue_done > 0) {
 			snprintf(line, sizeof line, "Cancelled. %d installed before that; the rest was dropped.", queue_done);
 		} else if (state == GOD_CANCELLED) {
@@ -9909,8 +10175,17 @@ fly_sel = 2;
 					} else if (a_pressed && flyout == 18) {
 						// A device that was found: pair with it and connect (hold its pairing mode until it says connected).
 						const int d = bt_row_device((int)fly_sel);
+						int usb[4];
+						const int usb_count = bt_usb_rows(usb, 4);
+						const int usb_row = (int)fly_sel - bt_link_count;
 						if (d >= 0 && bt_is_gamepad(bt_devs[d].class_of_device)) {
 							bt_request_pair(bt_devs[d].address);
+							sfx_play(SFX_SELECT);
+						} else if (usb_row >= 0 && usb_row < usb_count) {
+							// A pad on a cable: the plugin keeps the wish and connects it when the cable is out.
+							char address[18];
+							bt_pad_address(&sony_pads[usb[usb_row]], address, sizeof address);
+							bt_request_pair(address);
 							sfx_play(SFX_SELECT);
 						} else {
 							sfx_play(SFX_BACK);
