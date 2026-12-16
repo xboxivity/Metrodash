@@ -131,7 +131,8 @@ int torrent_look_files(const uint8_t *data, size_t len, TorrentFile **files);
 // caller frees both.
 int torrent_saved_files(const char *state_dir, const uint8_t hash[20], TorrentFile **files, char **select);
 
-typedef enum { TORRENT_PAUSE, TORRENT_RESUME, TORRENT_REMOVE, TORRENT_DELETE } TorrentCommand;
+// TORRENT_RECHECK looks at every wanted piece on the drive again and keeps those whose data is right.
+typedef enum { TORRENT_PAUSE, TORRENT_RESUME, TORRENT_REMOVE, TORRENT_DELETE, TORRENT_RECHECK } TorrentCommand;
 void torrent_command(const uint8_t hash[20], TorrentCommand command);
 
 int torrent_snapshot(TorrentInfo *out, int max);

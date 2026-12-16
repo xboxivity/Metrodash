@@ -9,8 +9,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // Reads up to len bytes of the zip file at offset; returns how many, fewer only at its end, or -1 on a failure.
 typedef int64_t (*ZipFileRead)(void *context, uint64_t offset, void *buffer, size_t len);
+
+// Archives that are not zips take the same entries: method says which kind, local_offset is the number of the file in the
+// archive and packed_bytes the archive's whole length. A flag 0x100 means crc is known.
+enum { ZIP_METHOD_7Z = 0x7A00, ZIP_METHOD_RAR = 0x7A01 };
 
 typedef struct {
 	// The file's name inside the zip, without its folders.
@@ -20,8 +28,8 @@ typedef struct {
 	uint16_t method, flags;
 } ZipEntry;
 
-// The .iso files in a zip, in the order its list has them: how many (up to max are written to out), or -1 if it isn't a
-// zip that can be read.
+// The .iso files in a zip (or a 7z or a RAR, told apart by the file's first bytes), in the order its list has them: how many
+// (up to max are written to out), or -1 if it isn't an archive that can be read.
 int zip_list_isos(ZipFileRead read, void *context, uint64_t file_bytes, ZipEntry *out, int max);
 
 // Each entry of the zip in turn, with its whole path inside it (not ended by a zero); false from visit ends the walk.
@@ -50,6 +58,16 @@ typedef struct {
 	char message[96];
 } ZipPipe;
 
+// For the unpackers of the other archives (sevenzip.c): a buffer to fill once one is free, NULL if the reader has had enough,
+// and the handing over of it, length bytes full. Their lists and their unpacking (a reason for failure, or NULL).
+uint8_t *zip_pipe_free_buffer(ZipPipe *pipe);
+void zip_pipe_hand_over(ZipPipe *pipe, size_t length);
+int sz_list_isos(ZipFileRead read, void *context, uint64_t file_bytes, ZipEntry *out, int max);
+const char *sz_unpack(ZipPipe *pipe);
+// The same for a RAR (rarpack.cpp: the entry's local_offset is the number of its header; packed_bytes the archive's length).
+int rar_list_isos(ZipFileRead read, void *context, uint64_t file_bytes, ZipEntry *out, int max);
+const char *rar_unpack(ZipPipe *pipe);
+
 bool zip_pipe_open(ZipPipe *pipe, ZipFileRead read, void *context, const ZipEntry *entry);
 // The unpacking itself: returns when the whole file is out, on a failure, or soon after zip_pipe_stop.
 void zip_pipe_produce(ZipPipe *pipe);
@@ -58,5 +76,9 @@ int64_t zip_pipe_read(ZipPipe *pipe, void *buffer, size_t len);
 // Tells the producer to stop and waits until it has: only after it was started.
 void zip_pipe_stop(ZipPipe *pipe);
 void zip_pipe_close(ZipPipe *pipe);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

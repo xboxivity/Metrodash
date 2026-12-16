@@ -24,6 +24,8 @@
 
 #define FOLDER "\\Device\\Harddisk0\\Partition1\\PeerPressure\\Metrodash\\"
 static const char LOG_PATH[] = FOLDER "logs\\bluetooth.log";
+// The last start's log, kept at the next: after a freeze, what the plugin did before it.
+static const char OLD_LOG_PATH[] = FOLDER "logs\\bluetooth.old.log";
 static const char LOG_FOLDER[] = FOLDER "logs";
 // Its presence, the dashboard's setting, stops the log.
 static const char NOLOG_PATH[] = FOLDER "nolog.txt";
@@ -606,6 +608,8 @@ typedef struct {
 	Channel ch[3];
 	uint32_t reports;
 	uint8_t auth_tries, retry, master;
+	// 1 while the controller is given time to start the authentication itself; 2 when the host is to start it.
+	uint8_t auth_defer;
 	// The last input report: four sticks, three bytes of buttons, two triggers.
 	uint8_t pad[9];
 	// A DualSense: 1 once known; whether its full reports (0x31) have begun; how many times the switch to them was asked.
@@ -770,6 +774,7 @@ static void link_free(Link *l)
 		shared.connected[l - links] = 0;
 	}
 	l->headphones = 0;
+	l->auth_defer = 0;
 	l->stage = LK_FREE;
 }
 
@@ -1482,6 +1487,16 @@ static long on_acl_in(Transfer *t, long status)
 // ---- the events of a link
 static void do_soft_restart(void);
 
+// The controller began the pairing (its own Link Key Request or IO Capability Request reached the host): the host leaves it to it.
+static void controller_started(const uint8_t *address)
+{
+	Link *const l = link_by_address(address);
+	if (l && l->auth_defer == 1) {
+		l->auth_defer = 0;
+		rec_push(REC_NOTE, "the controller started the pairing itself, link", (int32_t)(l - links), 0, NULL, 0);
+	}
+}
+
 static void on_link_event(const uint8_t *e)
 {
 	switch (e[0]) {
@@ -1555,6 +1570,13 @@ static void on_link_event(const uint8_t *e)
 			hci_send(0x041D, r, 2);
 			hci_send(0x041B, r, 2);
 			hci_send(0x041C, page, 3);
+		}
+		// A DualShock 4 that was connected to for pairing is given a moment to start the authentication itself (one that wouldn't pair
+		// when the host started it); the host does it after 2.5 seconds if the controller hasn't.
+		if (l->outgoing && name_is_dualshock(l->name)) {
+			l->auth_defer = 1;
+			rec_push(REC_NOTE, "a DualShock was connected to: it may start the pairing itself, link", (int32_t)(l - links), 0, NULL, 0);
+			break;
 		}
 		hci_send(OP_AUTH_REQUESTED, r, 2);
 		break;
@@ -1632,6 +1654,7 @@ static void on_link_event(const uint8_t *e)
 		uint8_t r[22];
 		for (uint32_t i = 0; i < 6; i++)
 			r[i] = e[2 + i];
+		controller_started(e + 2);
 		if (k) {
 			for (uint32_t i = 0; i < 16; i++)
 				r[6 + i] = k->key[i];
@@ -1669,6 +1692,7 @@ static void on_link_event(const uint8_t *e)
 		uint8_t r[9] = { 0 };
 		for (uint32_t i = 0; i < 6; i++)
 			r[i] = e[2 + i];
+		controller_started(e + 2);
 		// DisplayYesNo, as a computer's own Bluetooth is: the user confirmation that follows is answered yes at once. A newer
 		// dongle ended the pairing of a DualShock 4 when both sides said they had no input and no output.
 		r[6] = 1;
@@ -1720,6 +1744,12 @@ static void do_housekeeping(void)
 {
 	for (uint32_t i = 0; i < LINK_MAX; i++) {
 		Link *const l = &links[i];
+		if (l->stage == LK_AUTH && l->auth_defer == 2) {
+			l->auth_defer = 0;
+			rec_push(REC_NOTE, "the controller didn't start the pairing: the host does, link", (int32_t)i, 0, NULL, 0);
+			const uint8_t r[2] = { (uint8_t)l->handle, (uint8_t)(l->handle >> 8) };
+			hci_send(OP_AUTH_REQUESTED, r, 2);
+		}
 		if (l->stage == LK_AUTH && l->retry && l->auth_tries < 6) {
 			l->retry = 0;
 			l->auth_tries++;
@@ -2216,6 +2246,8 @@ static int32_t head_mix[HEAD_SAMPLES][2];
 static volatile uint32_t head_allowed, head_level = 6;
 static volatile uint32_t audio_underruns, audio_overruns;
 static volatile uint32_t speaker_on, volume_level = 7, headphone_level = 4;
+// The speaker setting 'USB only': nothing is sent over Bluetooth, which leaves the radio to the controls.
+static volatile uint32_t bt_usb_only;
 // What a sample is multiplied by, in 256ths, for each volume: 7 is the sound as it is mixed.
 static const uint16_t volume_gain[11] = { 0, 16, 32, 64, 96, 128, 181, 256, 362, 512, 724 };
 // Headphones are far more sensitive than the speaker, so theirs start much lower (the first is 38 dB down, where the
@@ -2415,7 +2447,7 @@ static void usb_send_pad(UsbPad *p)
 			b[5] = 0x60;
 			b[6] = 0x64;
 			b[8] = p->headphones ? 0x00 : 0x30; // the headphones in stereo, or the internal speaker
-			b[38] = 0x02;
+			b[38] = 0x05; // the speaker preamplifier, as over Bluetooth (state[37])
 		}
 		length = 63;
 	} else {
@@ -3888,9 +3920,15 @@ static void install_audio_capture(void)
 // packet of 200 bytes (160 kbit/s), and hands that to Usbd's DPC, which puts it in an output report (0x35, 334 bytes, with no haptics
 // block: with one, 0x36, it needs two radio packets and the link drops a third of them) and sends it. The rules are the USB ones: the jack and the speaker each have their volume, the touchpad's click
 // sets the one that is playing, the speaker is heard only when switched on, and the sound goes mono to the speaker.
+// BT_MAIL is a power of two. After a stall of the encoder's thread (the game took its processor) up to BT_MAIL packets are made at once to
+// catch up, and the rings keep what came in for as long as 5 packets (53 ms) before the oldest is let go.
+// The audio's size in a packet. It must be 200 (160 kbit/s): 187 (150 kbit/s, to fit the 206 byte report) and 100, 80 sounded horrible, the pad
+// probably reads 200 bytes whatever the packet says.
+enum { BT_SEND_BYTES = 200 };
 enum { BT_TAKE = 512, BT_REPORT = 398, BT_MAIL = 4, BT_FRAGMENT = 420 };
 static uint8_t bt_mail[BT_MAIL][BT_OPUS_BYTES];
 static volatile uint32_t bt_mail_head, bt_mail_tail, bt_audio_queued;
+static volatile uint32_t bt_state_sent;
 static volatile uint32_t bt_audio_sent, bt_audio_dropped, bt_audio_failed, bt_audio_slowest, bt_audio_time, bt_audio_timed;
 static Kdpc bt_audio_dpc, bt_setup_dpc, bt_scan_dpc, link_dpc;
 // For the log: the longest time between two packets leaving, and how many were over 16 ms and over 30 ms (10.7 is right).
@@ -3914,7 +3952,7 @@ static void link_routine(Kdpc *dpc, void *context, void *arg1, void *arg2)
 
 static bool link_audible(const Link *l)
 {
-	return l->headphones || speaker_on;
+	return !bt_usb_only && (l->headphones || speaker_on);
 }
 
 // The state as both kinds of report carry it, from the first flag byte: the volumes and where the sound goes.
@@ -3927,7 +3965,7 @@ static void ds5_audio_state(const Link *l, uint32_t index, uint8_t *state)
 	state[4] = 0x60;   // headphones
 	state[5] = 0x64;   // speaker
 	state[7] = l->headphones ? 0x00 : 0x30; // the headphones in stereo, or the internal speaker
-	state[37] = 0x05;  // the speaker's preamplifier
+	state[37] = 0x05;  // the speaker's preamplifier: the same as over USB (b[38] there)
 }
 
 // The link, for the log: the pad's reports and the longest time between two of them (microseconds), and those over 30 ms.
@@ -3945,6 +3983,9 @@ static void bt_audio_input(Link *l, uint32_t index, const uint8_t *d)
 				link_gap = gap;
 			if (gap > 30000)
 				link_late++;
+			// The same for the pad's reports (the controls): more than 60 ms without one can be felt.
+			if (gap > 60000)
+				rec_push(REC_NOTE, "audio: no report from the pad for, ms, packets sent so far", (int32_t)(gap / 1000), (int32_t)bt_audio_sent, NULL, 0);
 		}
 		link_last_report = now;
 		link_reports++;
@@ -3977,7 +4018,14 @@ static void bt_send_audio(const Link *l, uint32_t index, const uint8_t *packet, 
 {
 	static uint8_t message[1 + BT_REPORT];
 	static uint8_t counter;
-	const uint32_t audio_at = 76, need = audio_at + 2 + bytes + 4;
+	// The state block (65 bytes, nearly all zeros) goes with the first packet, when what it says changes (the rumble, the headphones), and
+	// every 32 packets (a third of a second) in case one was lost; the others leave it out, which is 64 bytes less on the air.
+	static uint32_t last_sig, since_state, last_clock;
+	static int32_t last_link = -1;
+	const uint32_t sig = (uint32_t)ds5_right(shared.rumble[index][0], shared.rumble[index][1]) << 16 | (uint32_t)ds5_left(shared.rumble[index][0], shared.rumble[index][1]) << 8 | (l->headphones ? 1u : 0u);
+	const uint32_t clock = now_tenths();
+	const bool with_state = last_link != (int32_t)index || sig != last_sig || since_state >= 31 || clock - last_clock > 10;
+	const uint32_t audio_at = with_state ? 76 : 11, need = audio_at + 2 + bytes + 4;
 	uint32_t number = 0x32, report = 142;
 	while (report < need && report < BT_REPORT) {
 		number++;
@@ -3996,6 +4044,12 @@ static void bt_send_audio(const Link *l, uint32_t index, const uint8_t *packet, 
 		bt_audio_dropped++;
 		return;
 	}
+	last_link = (int32_t)index;
+	last_sig = sig;
+	last_clock = clock;
+	since_state = with_state ? 0 : since_state + 1;
+	if (with_state)
+		bt_state_sent++;
 	for (uint32_t i = 0; i < sizeof message; i++)
 		message[i] = 0;
 	message[0] = 0xA2;
@@ -4008,14 +4062,16 @@ static void bt_send_audio(const Link *l, uint32_t index, const uint8_t *packet, 
 	for (uint32_t i = 5; i <= 9; i++)
 		r[i] = 64;
 	r[10] = counter++;
-	r[11] = 0x90; // the state, 63 bytes
-	r[12] = 63;
-	uint8_t *const state = r + 13;
-	state[0] = 0x03;
-	state[2] = ds5_right(shared.rumble[index][0], shared.rumble[index][1]);
-	state[3] = ds5_left(shared.rumble[index][0], shared.rumble[index][1]);
-	state[38] = 0x04;
-	ds5_audio_state(l, index, state);
+	if (with_state) {
+		r[11] = 0x90; // the state, 63 bytes
+		r[12] = 63;
+		uint8_t *const state = r + 13;
+		state[0] = 0x03;
+		state[2] = ds5_right(shared.rumble[index][0], shared.rumble[index][1]);
+		state[3] = ds5_left(shared.rumble[index][0], shared.rumble[index][1]);
+		state[38] = 0x04;
+		ds5_audio_state(l, index, state);
+	}
 	r[audio_at] = l->headphones ? 0x96 : 0x93; // the headphones' or the speaker's packet
 	r[audio_at + 1] = (uint8_t)bytes;
 	for (uint32_t i = 0; i < bytes; i++)
@@ -4072,12 +4128,15 @@ static void bt_audio_routine(Kdpc *dpc, void *context, void *arg1, void *arg2)
 					bt_gap_late++;
 				if (gap > 30000)
 					bt_gap_very_late++;
+				// More than 60 ms is a stutter: noted with the log's time stamp, how long, and the packets dropped so far.
+				if (gap > 60000)
+					rec_push(REC_NOTE, "audio: a pause between two packets leaving, ms, packets dropped so far", (int32_t)(gap / 1000), (int32_t)bt_audio_dropped, NULL, 0);
 			}
 			last_send = now;
 		}
 		const int32_t index = bt_audio_link;
 		if (index >= 0 && dev_state == DEV_READY && links[index].stage == LK_CONNECTED && links[index].ch[1].state == CH_OPEN)
-			bt_send_audio(&links[index], (uint32_t)index, bt_mail[bt_mail_tail % BT_MAIL], BT_OPUS_BYTES);
+			bt_send_audio(&links[index], (uint32_t)index, bt_mail[bt_mail_tail % BT_MAIL], BT_SEND_BYTES);
 		BARRIER();
 		bt_mail_tail++;
 	}
@@ -4229,10 +4288,10 @@ static uint32_t bt_audio_thread(void *context)
 			const uint32_t now = now_tenths();
 			if (now - last_stats >= 200) {
 				last_stats = now;
-				xsdk_plugin_log("audio: sent %u, dropped %u, encoder failed %u, encoder slowest %u us, average %u us, in the dongle %u; pad's reports %u, longest gap %u us, over 30 ms %u",
+				xsdk_plugin_log("audio: sent %u, dropped %u, encoder failed %u, encoder slowest %u us, average %u us, in the dongle %u; pad's reports %u, longest gap %u us, over 30 ms %u, with the state block %u",
 					(unsigned)bt_audio_sent, (unsigned)bt_audio_dropped, (unsigned)bt_audio_failed, (unsigned)bt_audio_slowest,
 					(unsigned)(bt_audio_timed ? bt_audio_time / bt_audio_timed : 0),
-					(unsigned)acl_outstanding, (unsigned)link_reports, (unsigned)link_gap, (unsigned)link_late);
+					(unsigned)acl_outstanding, (unsigned)link_reports, (unsigned)link_gap, (unsigned)link_late, (unsigned)bt_state_sent);
 				xsdk_plugin_log("audio: reports in: full %u (length %u), short %u, others %u (last number %02X, length %u); signal %d, quality %d",
 					(unsigned)hid_full, (unsigned)hid_full_n, (unsigned)hid_short, (unsigned)hid_other, (unsigned)hid_other_id,
 					(unsigned)hid_other_n, (int)link_signal, (int)link_quality);
@@ -4265,7 +4324,7 @@ static uint32_t bt_audio_thread(void *context)
 				pcm[2 * j] = (int16_t)clip16(clip16(left) * gain >> 8);
 				pcm[2 * j + 1] = (int16_t)clip16(clip16(right) * gain >> 8);
 			}
-			if (bt_opus_encode(pcm, bt_mail[bt_mail_head % BT_MAIL], BT_OPUS_BYTES, 2) != 0) {
+			if (bt_opus_encode(pcm, bt_mail[bt_mail_head % BT_MAIL], BT_SEND_BYTES, 2) != 0) {
 				bt_audio_failed++;
 				continue;
 			}
@@ -4960,6 +5019,17 @@ static int read_file(const char *path, char *buffer, uint32_t max)
 	return (int)io_status.information;
 }
 
+// The speaker file beside the XEX: absent is off, empty is on over USB and Bluetooth, and 'u' is on over USB only.
+static void read_speaker(void)
+{
+	char text[4] = { 0 };
+	const bool on = file_exists(SPEAKER_PATH);
+	if (on && read_file(SPEAKER_PATH, text, sizeof text) < 0)
+		text[0] = 0;
+	speaker_on = on;
+	bt_usb_only = on && text[0] == 'u';
+}
+
 static bool write_file(const char *path, const char *text, uint32_t length)
 {
 	const ANSI_STRING name = ansi(path);
@@ -4985,6 +5055,35 @@ static void remove_file(const char *path)
 		return;
 	const FILE_DISPOSITION_INFORMATION disposition = { .delete_file = 1 };
 	(void)NtSetInformationFile(file, &io_status, &disposition, sizeof disposition, FILE_DISPOSITION_INFORMATION_CLASS);
+	(void)NtClose(file);
+}
+
+// Renames a file, replacing what has the new name; to is a whole path, as from is.
+static void rename_file(const char *from, const char *to)
+{
+	const ANSI_STRING name = ansi(from);
+	const OBJECT_ATTRIBUTES attributes = { .name = &name };
+	HANDLE file;
+	IO_STATUS_BLOCK io_status;
+	if (!NT_SUCCESS(NtCreateFile(&file, DELETE | SYNCHRONIZE, &attributes, &io_status, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN,
+			FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)))
+		return;
+	const FILE_RENAME_INFORMATION information = { .replace_if_exists = 1, .name = ansi(to) };
+	(void)NtSetInformationFile(file, &io_status, &information, sizeof information, FILE_RENAME_INFORMATION_CLASS);
+	(void)NtClose(file);
+}
+
+// Asks the kernel to put what is cached of the file on the disk, so that a freeze soon after doesn't lose it.
+static void flush_file(const char *path)
+{
+	const ANSI_STRING name = ansi(path);
+	const OBJECT_ATTRIBUTES attributes = { .name = &name };
+	HANDLE file;
+	IO_STATUS_BLOCK io_status;
+	if (!NT_SUCCESS(NtCreateFile(&file, GENERIC_WRITE | SYNCHRONIZE, &attributes, &io_status, NULL, FILE_ATTRIBUTE_NORMAL,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)))
+		return;
+	(void)NtFlushBuffersFile(file, &io_status);
 	(void)NtClose(file);
 }
 
@@ -5408,9 +5507,8 @@ static void drain_ring(void)
 void plugin_main(HANDLE module)
 {
 	(void)make_folder(LOG_FOLDER);
-	// A log over 256 KB is started again: appending to a large one costs more with every line.
-	if (file_bytes(LOG_PATH) > 256 * 1024)
-		remove_file(LOG_PATH);
+	// Each start has its own log, and the last start's is kept beside it: a freeze's log isn't lost at the start after it.
+	rename_file(LOG_PATH, OLD_LOG_PATH);
 	verbose_log = file_exists(DEBUG_PATH);
 	no_log = file_exists(NOLOG_PATH);
 	xsdk_plugin_log_open(LOG_PATH);
@@ -5467,7 +5565,7 @@ void plugin_main(HANDLE module)
 	}
 	find_rescan();
 	audio_probe = file_exists(AUDIOPROBE_PATH);
-	speaker_on = file_exists(SPEAKER_PATH);
+	read_speaker();
 	lights_read();
 	{
 		char text[8];
@@ -5521,6 +5619,7 @@ void plugin_main(HANDLE module)
 	uint8_t tried[4][6] = { { 0 } };
 	uint8_t last_rumble[LINK_MAX][2] = { { 0 } };
 	uint32_t connect_wait[LINK_MAX] = { 0 };
+	uint32_t defer_wait[LINK_MAX] = { 0 };
 	const char *last_failure = NULL;
 	// XamGetCurrentTitleId (XAM 463).
 	uint32_t (*get_title_id)(void) = NULL;
@@ -5644,7 +5743,7 @@ void plugin_main(HANDLE module)
 		}
 		if (polls % 10 == 0) {
 			read_config();
-			speaker_on = file_exists(SPEAKER_PATH);
+			read_speaker();
 			no_log = file_exists(NOLOG_PATH);
 		}
 		if (polls % 20 == 0 && volume_level != saved_volume) {
@@ -5666,6 +5765,23 @@ void plugin_main(HANDLE module)
 			healthy = true;
 			remove_file(TRIES_PATH);
 			xsdk_plugin_log("bluetooth: running well, the start is counted good");
+		}
+		// A line every ten seconds, put on the disk: after a freeze, the last one says about when it came and what was going on.
+		if (polls % 100 == 0) {
+			const uint32_t at = now_tenths();
+			xsdk_plugin_log("bluetooth: [%u.%u] alive: %s; links %u/%u/%u/%u, reports %u/%u/%u/%u; audio %u sent, %u dropped; "
+				"pad reads title %u, system %u; event errors %u, pipe errors %u, command %s, ring %u waiting, running title %08X",
+				(unsigned)(at / 10), (unsigned)(at % 10), dev_state_names[state],
+				(unsigned)links[0].stage, (unsigned)links[1].stage, (unsigned)links[2].stage, (unsigned)links[3].stage,
+				(unsigned)links[0].reports, (unsigned)links[1].reports, (unsigned)links[2].reports, (unsigned)links[3].reports,
+				(unsigned)bt_audio_sent, (unsigned)bt_audio_dropped, (unsigned)calls_from_title, (unsigned)calls_from_system,
+				(unsigned)event_errors, (unsigned)bulk_errors, cmd_in_flight ? "waiting" : "idle",
+				(unsigned)((ring_head + RING_SIZE - ring_tail) % RING_SIZE), (unsigned)last_title);
+			if (!no_log)
+				flush_file(LOG_PATH);
+			// Appending costs more as the file grows: past 1 MB it becomes the old one and a new one starts.
+			if (file_bytes(LOG_PATH) > 1024 * 1024)
+				rename_file(LOG_PATH, OLD_LOG_PATH);
 		}
 		// A line in the log every ten seconds: what a title launch does to the dongle shows in the times between.
 		if (verbose_log && polls % 100 == 0) {
@@ -5839,6 +5955,16 @@ void plugin_main(HANDLE module)
 				}
 				if (links[i].retry && polls % 5 == 0)
 					work = true;
+				// A DualShock that is given 2.5 seconds to start the pairing itself.
+				if (links[i].stage == LK_AUTH && links[i].auth_defer == 1) {
+					if (++defer_wait[i] >= 25) {
+						links[i].auth_defer = 2;
+						defer_wait[i] = 0;
+						work = true;
+					}
+				} else {
+					defer_wait[i] = 0;
+				}
 				if (links[i].stage == LK_L2CAP && links[i].ch[0].state == CH_NONE && !links[i].outgoing) {
 					if (++connect_wait[i] == 15) {
 						connect_mask |= 1u << i;

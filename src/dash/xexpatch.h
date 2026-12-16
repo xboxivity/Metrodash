@@ -116,8 +116,16 @@ static void xp_sha1_final(XpSha1 *s, uint8_t out[20])
 
 enum { XP_EXECUTION_INFO = 0x00040006 };
 
+// With media_id, version and base_version too when version is not 0 (a test: whether XAM matches a title update to them).
+static int xex_set_identity(uint8_t *xex, size_t size, uint32_t title_id, uint32_t media_id, uint32_t version, uint32_t base_version);
+
 // Returns 0 on success, -1 if xex isn't an XEX2 this can patch.
-static int xex_set_title_id(uint8_t *xex, size_t size, uint32_t title_id)
+__attribute__((unused)) static int xex_set_title_id(uint8_t *xex, size_t size, uint32_t title_id)
+{
+	return xex_set_identity(xex, size, title_id, 0, 0, 0);
+}
+
+static int xex_set_identity(uint8_t *xex, size_t size, uint32_t title_id, uint32_t media_id, uint32_t version, uint32_t base_version)
 {
 	if (size < 0x100 || memcmp(xex, "XEX2", 4) != 0)
 		return -1;
@@ -134,6 +142,11 @@ static int xex_set_title_id(uint8_t *xex, size_t size, uint32_t title_id)
 	if (!block || block + 16 > header_size)
 		return -1;
 	xp_put32(xex + block + 12, title_id);
+	if (version) {
+		xp_put32(xex + block, media_id);
+		xp_put32(xex + block + 4, version);
+		xp_put32(xex + block + 8, base_version);
+	}
 	XpSha1 sha;
 	uint8_t digest[20];
 	xp_sha1_init(&sha);

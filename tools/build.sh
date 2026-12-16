@@ -14,7 +14,7 @@ XSDK=${XSDK:-$HOME/xsdk}
 TOOLCHAIN=${TOOLCHAIN:-$HOME/xsdk-gcc}
 FFMPEG=${FFMPEG:-/root/ffmpeg-x360}
 WORK=${WORK:-$HOME/metrodash-build}
-mkdir -p "$WORK/zlib" "$ROOT/build"
+mkdir -p "$WORK/zlib" "$WORK/lzma" "$ROOT/build"
 # Our fix to the SDK's display (without it a screen of noise flashes as the dashboard opens): applied once, then the SDK's
 # library is made again.
 if ! grep -q lut_filled "$XSDK/src/display.c"; then
@@ -27,8 +27,11 @@ if ! grep -q xsdk_gpu_guide_words "$XSDK/src/gpu.c"; then
 	make -C "$XSDK" TOOLCHAIN="$TOOLCHAIN/bin/powerpc-xsdk-elf-" build/libxsdk.a
 fi
 # the dashboard and the player are built as one program, from one flat folder
-cp "$ROOT"/src/dash/*.c "$ROOT"/src/dash/*.h "$ROOT"/src/dash/*.vert "$ROOT"/src/dash/*.frag "$ROOT"/src/dash/CMakeLists.txt "$WORK"/
+cp "$ROOT"/src/dash/*.c "$ROOT"/src/dash/*.cpp "$ROOT"/src/dash/*.h "$ROOT"/src/dash/*.vert "$ROOT"/src/dash/*.frag "$ROOT"/src/dash/CMakeLists.txt "$WORK"/
 cp "$ROOT"/src/dash/zlib/* "$WORK"/zlib/
+cp "$ROOT"/src/dash/lzma/* "$WORK"/lzma/
+mkdir -p "$WORK/unrar"
+cp "$ROOT"/src/dash/unrar/* "$WORK"/unrar/
 cp "$ROOT"/src/player/player.c "$ROOT"/src/player/player.h "$ROOT"/src/player/subs.c "$ROOT"/src/player/subs.h \
 	"$ROOT"/src/player/screen.vert "$ROOT"/src/player/yuv.frag "$WORK"/
 cd "$WORK"

@@ -8,9 +8,11 @@
 // the title ID is sent. Each JPEG is decoded with stb_image and drawn as a textured quad. XboxUnity's covers, shown by
 // default, are in unity_art.h.
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <math.h>
 #include <netdb.h>
 #include <pthread.h>
@@ -73,6 +75,8 @@ enum {
 	TORRENT_TILE = MAX_GAMES - 7,
 	// And the media player's: the videos and pictures on the drives.
 	MEDIA_TILE = MAX_GAMES - 8,
+	// The last tile of the libraries: the games or apps hidden from the grid, one folder of them.
+	HIDDEN_TILE = MAX_GAMES - 9,
 	HEADER_BYTES = 0x2000,
 	NAME_BYTES = 96,
 	ROWS = 2,
@@ -160,7 +164,7 @@ static void utf16be_to_utf8(const uint8_t *p, size_t chars, char *out, size_t ou
 
 static void read_package(const char *path, const char *file_name, uint32_t type)
 {
-	if ((*scan_total) >= MEDIA_TILE || strlen(file_name) >= sizeof games[0].file) {
+	if ((*scan_total) >= HIDDEN_TILE || strlen(file_name) >= sizeof games[0].file) {
 		xsdk_log_write("scan: skipped %s: too many games or a name that is too long", file_name);
 		return;
 	}
@@ -241,7 +245,7 @@ static void scan_folder_games(const char *root)
 		return;
 	struct dirent *entry;
 	while ((entry = readdir(dir)) != NULL) {
-		if (entry->d_name[0] == '.' || (*scan_total) >= MEDIA_TILE)
+		if (entry->d_name[0] == '.' || (*scan_total) >= HIDDEN_TILE)
 			continue;
 		char path[200];
 		if (snprintf(path, sizeof path, "%s/%s/default.xex", root, entry->d_name) >= (int)sizeof path)
@@ -431,7 +435,7 @@ static bool games_load(void)
 		return false;
 	GamesCacheHeader header;
 	bool good = read(fd, &header, sizeof header) == (ssize_t)sizeof header && header.magic == GAMES_CACHE_MAGIC &&
-		header.version == GAMES_CACHE_VERSION && header.item_bytes == sizeof(Game) && header.count > 0 && header.count <= MEDIA_TILE;
+		header.version == GAMES_CACHE_VERSION && header.item_bytes == sizeof(Game) && header.count > 0 && header.count <= HIDDEN_TILE;
 	if (good)
 		good = read(fd, games, header.count * sizeof(Game)) == (ssize_t)(header.count * sizeof(Game));
 	close(fd);
@@ -494,14 +498,14 @@ static bool file_holds(const char *path, const uint8_t *data, size_t size)
 
 // Writes the launcher to path with title_id as its ID; false on any failure. One that is there already, byte for byte, is
 // left as it is; one from another build of the dashboard is written over.
-static bool make_stub(const char *path, uint32_t title_id)
+static bool make_stub(const char *path, uint32_t title_id, uint32_t media_id, uint32_t version, uint32_t base_version)
 {
 	const size_t size = (size_t)(stub_xex_end - stub_xex);
 	uint8_t *const xex = malloc(size);
 	if (!xex)
 		return false;
 	memcpy(xex, stub_xex, size);
-	bool ok = xex_set_title_id(xex, size, title_id) == 0;
+	bool ok = xex_set_identity(xex, size, title_id, media_id, version, base_version) == 0;
 	if (ok && !file_holds(path, xex, size)) {
 		const int out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 		ok = out >= 0 && write(out, xex, size) == (ssize_t)size;
@@ -695,7 +699,35 @@ static void launch(const Game *game, char *message, size_t message_bytes)
 	logging_for_launchers();
 	char stub[48];
 	snprintf(stub, sizeof stub, "game:\\stubs\\stub_%08X.xex", (unsigned)game->title_id);
-	if (!make_stub(stub, game->title_id)) {
+	// A test switch: game:/launch_variant.txt holds the way (0 to 5) the launcher starts the game (stub.c). Ways 4 and 5 give the
+	// launcher the game's own media ID and versions, read from its package, as well as its title ID.
+	unsigned way_number = 0;
+	{
+		FILE *const way = fopen("game:/launch_variant.txt", "r");
+		if (way) {
+			if (fscanf(way, "%u", &way_number) != 1 || way_number > 9)
+				way_number = 0;
+			fclose(way);
+		}
+	}
+	uint32_t media_id = 0, version = 0, base_version = 0;
+	if (way_number == 4 || way_number == 5) {
+		char package[160];
+		snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/%08X/%s", (unsigned)game->title_id,
+			(unsigned)game->content_type, game->file);
+		uint8_t header[0x400];
+		const int in = open(package, O_RDONLY);
+		if (in >= 0 && read(in, header, sizeof header) == (ssize_t)sizeof header) {
+			media_id = be32(header + 0x354);
+			version = be32(header + 0x358);
+			base_version = be32(header + 0x35C);
+		}
+		if (in >= 0)
+			close(in);
+		xsdk_log_write("launch: identity from the package: media %08X, version %08X, base %08X", (unsigned)media_id,
+			(unsigned)version, (unsigned)base_version);
+	}
+	if (!make_stub(stub, game->title_id, media_id, version, base_version)) {
 		snprintf(message, message_bytes, "Can't make the launcher for %08X", (unsigned)game->title_id);
 		return;
 	}
@@ -704,6 +736,34 @@ static void launch(const Game *game, char *message, size_t message_bytes)
 	request.magic = REQUEST_MAGIC;
 	request.content_type = game->content_type;
 	strcpy(request.file, game->file);
+	// A test switch: game:/launch_variant.txt holds the way (0 to 3) the launcher starts the game (stub.c), and the title
+	// update's package is looked for, to be given to it.
+	{
+		const unsigned number = way_number;
+		request.variant = (uint8_t)number;
+		request.title_id = game->title_id;
+		{
+			char package[160];
+			struct stat package_info;
+			snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/%08X/%s", (unsigned)game->title_id,
+				(unsigned)game->content_type, game->file);
+			request.package_bytes = stat(package, &package_info) == 0 ? (uint64_t)package_info.st_size : 0;
+		}
+		char folder[96];
+		snprintf(folder, sizeof folder, "hdd:/Content/0000000000000000/%08X/000B0000", (unsigned)game->title_id);
+		DIR *const updates = opendir(folder);
+		struct dirent *item;
+		while (updates && (item = readdir(updates)) != NULL) {
+			if (item->d_name[0] != '.' && strlen(item->d_name) < sizeof request.update) {
+				strcpy(request.update, item->d_name);
+				break;
+			}
+		}
+		if (updates)
+			closedir(updates);
+		if (number)
+			xsdk_log_write("launch: way %u, title update \"%s\"", number, request.update);
+	}
 	save_last_played(game->title_id);
 	play_note_launch(game->title_id);
 	xsdk_log_write("launch: starting %s for %s", stub, game->name);
@@ -801,7 +861,8 @@ static uint32_t bt_pads_address;
 // Auto-connect: the plugin searches by itself, pairs with any game controller it finds. A file is the switch.
 static bool bt_auto;
 // The setting for a DualSense's speaker: a file, off unless it is there.
-static bool ds_speaker;
+// The DualSense's speaker: 0 off, 1 on over USB and Bluetooth, 2 on over USB only (nothing over Bluetooth, which keeps the radio free).
+static int ds_speaker;
 // The Sony controllers that are connected, as the plugin says: each by its own Bluetooth address (12 hex digits), whether
 // it is a DualSense or a DualShock 4, and whether it is on a cable.
 typedef struct {
@@ -947,7 +1008,17 @@ static void bt_touch(const char *path)
 static void bt_load_settings(void)
 {
 	bt_auto = access("game:/bluetooth_auto.txt", F_OK) == 0;
-	ds_speaker = access("game:/bluetooth_speaker.txt", F_OK) == 0;
+	ds_speaker = 0;
+	if (access("game:/bluetooth_speaker.txt", F_OK) == 0) {
+		char mode = 0;
+		const int mfd = open("game:/bluetooth_speaker.txt", O_RDONLY);
+		if (mfd >= 0) {
+			if (read(mfd, &mode, 1) != 1)
+				mode = 0;
+			close(mfd);
+		}
+		ds_speaker = mode == 'u' ? 2 : 1;
+	}
 	lights_load();
 	char text[128] = { 0 };
 	const int fd = open("game:/bluetooth.txt", O_RDONLY);
@@ -1441,6 +1512,47 @@ static void debuglink_start(void)
 	xsdk_log_write("debuglink: XexLoadImage 0x%08X", (unsigned)status);
 }
 
+// ---- xamdump.xex: a one-off plugin (src/plugins/xamdump_module.c) that copies XAM's and the kernel's loaded code to
+// game:\xamdump, to be read on a PC. Loaded when xamdump_on.txt and xamdump.xex are beside the dashboard; the plugin removes the
+// switch first thing, so a start that goes wrong on it isn't repeated.
+// The same for launchlog.xex (src/plugins/launchlog_module.c), which stays loaded and writes down every start of a title; its
+// switch is launchlog_on.txt and stays until it is deleted.
+static void test_plugin_start(const char *switch_file, const char *plugin_file, const char *module_name)
+{
+	typedef NTSTATUS (*LoadImageCall)(const char *path, uint32_t type, uint32_t version, HANDLE *module);
+	HANDLE module = 0;
+	char switch_path[48], plugin_path[48];
+	snprintf(switch_path, sizeof switch_path, "game:/%s", switch_file);
+	snprintf(plugin_path, sizeof plugin_path, "game:/%s", plugin_file);
+	if (access(switch_path, F_OK) != 0 || access(plugin_path, F_OK) != 0 ||
+		XexGetModuleHandle(module_name, &module) == 0 || XboxKrnlVersion->build != 17559)
+		return;
+	const char *const self = ExLoadedImageName ? ExLoadedImageName : "";
+	const char *const slash = strrchr(self, '\\');
+	char path[256];
+	HANDLE kernel;
+	void *address = NULL;
+	if (!slash || snprintf(path, sizeof path, "%.*s\\%s", (int)(slash - self), self, plugin_file) >= (int)sizeof path ||
+		XexGetModuleHandle("xboxkrnl.exe", &kernel) != 0 || !NT_SUCCESS(XexGetProcedureAddress(kernel, 0x199, &address)) || !address)
+		return;
+	uint32_t region;
+	__asm__ volatile("mr %0, 13" : "=r"(region));
+	const uint32_t thread = *(volatile uint32_t *)(uintptr_t)(region + 0x100);
+	volatile uint8_t *const type = (volatile uint8_t *)(uintptr_t)(thread + 0x73);
+	const uint8_t old_type = *type;
+	*type = 2;
+	const NTSTATUS status = ((LoadImageCall)address)(path, 8, 0, &module);
+	*type = old_type;
+	xsdk_log_write("%s: XexLoadImage 0x%08X", module_name, (unsigned)status);
+}
+
+static void xamdump_start(void)
+{
+	test_plugin_start("xamdump_on.txt", "xamdump.xex", "xamdump.xex");
+	// launchlog.xex hooks XamLoaderLaunchTitleEx and the console hung twice with it loaded (2026-12-15): not started from here.
+	test_plugin_start("launchwatch_on.txt", "launchwatch.xex", "launchwatch.xex");
+}
+
 // ---- button presses and launches asked for from the PC, while debuglink is loaded: game:\debug_cmd.txt, one command,
 // "press <button> [<button> ...]" or "launch <title ID in hex>", removed once read. Several buttons are pressed one after
 // another, a few frames each, as fast hands would.
@@ -1756,8 +1868,8 @@ static void write_startup_count(int count)
 
 // PeerPressure boots into the dashboard named by DashboardPath in its Config.ini, and the stock Microsoft one when it's
 // empty. This empties it, after saving the file's first form beside it; only that line changes. Returns true once the
-// new file is in place.
-static bool set_stock_dashboard(void)
+// new file is in place. The path is empty for the stock one.
+static bool set_dashboard_path(const char *path)
 {
 	static const char config[] = "hdd:/PeerPressure/System/Config.ini";
 	static const char backup[] = "hdd:/PeerPressure/System/Config.ini.beforedash";
@@ -1802,19 +1914,24 @@ static bool set_stock_dashboard(void)
 	char *end = strchr(line, '\n');
 	const size_t before = (size_t)(line - text);
 	const char *after = end ? end : text + size;
-	static const char empty[] = "DashboardPath = \"\"";
-	const size_t out_bytes = before + sizeof empty - 1 + (size_t)(text + size - after);
+	char empty[320];
+	const int empty_len = snprintf(empty, sizeof empty, "DashboardPath = \"%s\"", path);
+	if (empty_len <= 0 || empty_len >= (int)sizeof empty) {
+		free(text);
+		return false;
+	}
+	const size_t out_bytes = before + (size_t)empty_len + (size_t)(text + size - after);
 	char *const out = malloc(out_bytes + 1);
 	if (!out) {
 		free(text);
 		return false;
 	}
 	memcpy(out, text, before);
-	memcpy(out + before, empty, sizeof empty - 1);
+	memcpy(out + before, empty, (size_t)empty_len);
 	// A carriage return before the newline stays: the rest of the line is dropped up to it.
 	const size_t rest = (size_t)(text + size - after);
 	const bool crlf = end && end > line && end[-1] == '\r';
-	size_t at = before + sizeof empty - 1;
+	size_t at = before + (size_t)empty_len;
 	if (crlf)
 		out[at++] = '\r';
 	memcpy(out + at, after, rest);
@@ -1834,11 +1951,22 @@ static bool set_stock_dashboard(void)
 	}
 	if (ok)
 		ok = rename(fresh, config) == 0;
-	xsdk_log_write("recovery: DashboardPath emptied: %s (errno %d)", ok ? "yes" : "NO", ok ? 0 : errno);
+	xsdk_log_write("recovery: DashboardPath set to \"%s\": %s (errno %d)", path, ok ? "yes" : "NO", ok ? 0 : errno);
 	free(out);
 	free(text);
 	return ok;
 }
+
+static bool set_stock_dashboard(void)
+{
+	return set_dashboard_path("");
+}
+
+// The console boots Metrodash.xex, the stable copy. This development tree is installed as Metrodash_unstable.xex and
+// only runs when asked for (tools/dbg.py unstable), which points DashboardPath here for one start: the first thing this
+// does is point it back, so a hang or a power cycle lands on the stable copy. Delete this when the tree becomes stable.
+#define DEV_BUILD 1
+#define STABLE_XEX "\\Device\\Harddisk0\\Partition1\\PeerPressure\\Metrodash\\Metrodash.xex"
 
 // ---- box art: download
 
@@ -2227,6 +2355,8 @@ static void *cover_thread(void *argument)
 // 0 nothing going on, 1 working, 2 done and the cover has to be loaded again, 3 done and nothing new came.
 static volatile int force_state;
 static uint32_t force_game_index;
+// Only the launch art is wanted.
+static bool force_launch_only;
 static char force_note[40];
 
 static void *force_art_thread(void *argument)
@@ -2250,7 +2380,8 @@ static void *force_art_thread(void *argument)
 	(void)unlink(jpg_new);
 	(void)unlink(bg_new);
 	snprintf(url, sizeof url, "/content/images/66acd000-77fe-1000-9115-d802%08x/1033/boxartlg.jpg", (unsigned)games[i].title_id);
-	const int cover = http_fetch("download.xbox.com", url, jpg_new);
+	const bool launch_only = force_launch_only;
+	const int cover = launch_only ? 1 : http_fetch("download.xbox.com", url, jpg_new);
 	if (cover == 0) {
 		(void)unlink(jpg);
 		(void)rename(jpg_new, jpg);
@@ -2260,7 +2391,7 @@ static void *force_art_thread(void *argument)
 		unity_mark_changed(games[i].title_id);
 	}
 	// And the default cover, XboxUnity's, afresh.
-	const int unity = unity_wanted(&games[i]) ? unity_refetch(games[i].title_id) : 1;
+	const int unity = !launch_only && unity_wanted(&games[i]) ? unity_refetch(games[i].title_id) : 1;
 	snprintf(url, sizeof url, "/content/images/66acd000-77fe-1000-9115-d802%08x/1033/background.jpg", (unsigned)games[i].title_id);
 	const int back = http_fetch("download.xbox.com", url, bg_new);
 	if (back == 0) {
@@ -2269,7 +2400,10 @@ static void *force_art_thread(void *argument)
 		(void)unlink(bg_none);
 		(void)unlink(custom_bg);
 	}
-	if (cover == 0 && back == 0)
+	if (launch_only)
+		snprintf(force_note, sizeof force_note, back == 0 ? "Launch art downloaded" : back < 0 ? "Couldn't reach the server" :
+			"The server has no launch art for it");
+	else if (cover == 0 && back == 0)
 		snprintf(force_note, sizeof force_note, "Cover and launch art downloaded");
 	else if (cover == 0)
 		snprintf(force_note, sizeof force_note, "Cover downloaded, no launch art");
@@ -2285,11 +2419,12 @@ static void *force_art_thread(void *argument)
 	return NULL;
 }
 
-static void force_art_begin(uint32_t game)
+static void force_art_begin(uint32_t game, bool launch_only)
 {
 	if (force_state == 1)
 		return;
 	force_game_index = game;
+	force_launch_only = launch_only;
 	force_note[0] = 0;
 	force_state = 1;
 	pthread_t thread;
@@ -3209,9 +3344,6 @@ static const Theme THEME_DARK = { 0xFF181D26, 0xFF232B37, 0xFF232C39, 0xFFF2F4F7
 // The stock dashboard's greys: a gradient from dark at the top to light at the bottom, light rows, a grey panel.
 static const Theme THEME_XBOX = { 0xFF7F8182, 0xFF5E6566, 0xFF2A3730, 0xFFFFFFFF, 0xFFE4E8E8, 0xFFD2D6D6, 0xD00A0D12,
 	0xFFE6EBEA, 0xFF2B3134, 0xFFC3CACA, 0xFF9CA4A5, 0xFF6E7778, 0xFF4B4D4E, 0xFFB7B8B8 };
-// A PlayStation 3 look: the cross-media bar's deep blue gradient, with soft light waves drifting over it.
-static const Theme THEME_PS3 = { 0xFF16408F, 0xFF1D4FA8, 0xFF2A5FBE, 0xFFFFFFFF, 0xFFC6D8F5, 0xFF8FB0E6, 0xD0071A44,
-	0xFF1B4A9E, 0xFFEEF4FF, 0xFF3A68B8, 0xFF123A80, 0xFF0A2459, 0xFF0B2A6B, 0xFF4C8FE0 };
 static Theme theme = { 0xFF181D26, 0xFF232B37, 0xFF232C39, 0xFFF2F4F7, 0xFFA9B2BE, 0xFF808A98, 0xD00A0D12,
 	0xFF242C38, 0xFFE9EDF1, 0xFF303A48, 0xFF1C232D, 0xFF1C232D, 0, 0 };
 #define COLOR_BG (theme.bg)
@@ -3233,16 +3365,15 @@ static const char *const accent_names[] = { "Green", "Blue", "Orange", "Purple",
 	"Xbox 360 green", "PlayStation blue" };
 enum { ACCENT_COUNT = sizeof accent_choices / sizeof accent_choices[0] };
 // The backgrounds, each with the colours that go with it.
-enum { BG_DARK, BG_XBOX, BG_PS3, BG_COUNT };
-static const char *const bg_names[BG_COUNT] = { "Dark", "Original Xbox 360", "PlayStation 3" };
-static const Theme *const bg_themes[BG_COUNT] = { &THEME_DARK, &THEME_XBOX, &THEME_PS3 };
+enum { BG_DARK, BG_XBOX, BG_COUNT };
+static const char *const bg_names[BG_COUNT] = { "Dark", "Original Xbox 360" };
+static const Theme *const bg_themes[BG_COUNT] = { &THEME_DARK, &THEME_XBOX };
 // The presets set both at once.
 typedef struct {
 	const char *name;
 	int accent, bg;
 } Preset;
-static const Preset presets[] = { { "Default", 0, BG_DARK }, { "Original Xbox 360", 7, BG_XBOX },
-	{ "PlayStation 3", 8, BG_PS3 } };
+static const Preset presets[] = { { "Default", 0, BG_DARK }, { "Original Xbox 360", 7, BG_XBOX } };
 enum { PRESET_COUNT = sizeof presets / sizeof presets[0] };
 static int accent_index, bg_index;
 static uint32_t accent_color = 0xFF7AC143;
@@ -3496,6 +3627,9 @@ static bool layout_ok[2];
 // Every game, the one played last first: what the library lists. The games tab shows only the first MAIN_TILES of them.
 static uint32_t all_list[MAX_GAMES];
 static uint32_t all_count;
+// The ones hidden from the grid are not in those lists: they are behind the Hidden tile at the end of each library.
+static uint32_t hidden_games[MAX_GAMES], hidden_apps[MAX_GAMES];
+static uint32_t hidden_games_count, hidden_apps_count;
 enum { MAIN_TILES = 8 };
 
 // ---- what the user has chosen for tiles: hidden from the main grids (still in All games and All apps), or moved from the
@@ -3676,6 +3810,27 @@ static void build_lists(void)
 		}
 		all_apps[b] = key;
 	}
+	// What is hidden leaves the libraries' lists for the hidden ones.
+	hidden_apps_count = 0;
+	hidden_games_count = 0;
+	{
+		uint32_t kept = 0;
+		for (uint32_t i = 0; i < all_apps_count; i++) {
+			if (is_hidden(all_apps[i]))
+				hidden_apps[hidden_apps_count++] = all_apps[i];
+			else
+				all_apps[kept++] = all_apps[i];
+		}
+		all_apps_count = kept;
+		kept = 0;
+		for (uint32_t i = 0; i < all_count; i++) {
+			if (is_hidden(all_list[i]))
+				hidden_games[hidden_games_count++] = all_list[i];
+			else
+				all_list[kept++] = all_list[i];
+		}
+		all_count = kept;
+	}
 	for (uint32_t i = 0; i < all_apps_count && app_list_count < MAIN_TILES; i++)
 		if (!is_hidden(all_apps[i]))
 			app_list[app_list_count++] = all_apps[i];
@@ -3695,7 +3850,7 @@ static void build_lists(void)
 	for (uint32_t i = 0; i < all_count && game_list_count < MAIN_TILES; i++)
 		if (!is_hidden(all_list[i]))
 			game_list[game_list_count++] = all_list[i];
-	if (all_count) {
+	if (all_count || hidden_games_count) {
 		for (uint32_t j = game_list_count; j > 1; j--)
 			game_list[j] = game_list[j - 1];
 		game_list[game_list_count ? 1 : 0] = ALL_TILE;
@@ -4279,6 +4434,11 @@ static void draw_tile(uint32_t game, int32_t x, int32_t y, int32_t w, int32_t h,
 		draw_outline(x, y, w, h, grow, 0xFFFFFFFF);
 		return;
 	}
+	if (game == HIDDEN_TILE) {
+		draw_icon_tile(ICON_HIDE, games[HIDDEN_TILE].name, x, y, w, h, base_w, mix_color(accent_dark(), accent_color, 0.25f), true);
+		draw_outline(x, y, w, h, grow, 0xFFFFFFFF);
+		return;
+	}
 	if (game == FILES_TILE || game == TORRENT_TILE || game == MEDIA_TILE) {
 		draw_icon_tile(game == FILES_TILE ? ICON_FOLDER : game == MEDIA_TILE ? ICON_PLAY : ICON_MAGNET,
 			game == FILES_TILE ? "File explorer" : game == MEDIA_TILE ? "Videos" : "Torrents", x, y, w, h,
@@ -4453,8 +4613,8 @@ static int32_t draw_wrapped(int32_t x, int32_t y, int32_t max_w, int scale, uint
 
 // Each settings page keeps its own scroll, so that two pages can be drawn while one changes to the other.
 // The torrents' settings are a page of this kind too (apps_ui.h).
-enum { BUTTONS_PAGE = 24, VOLUME_PAGE = 25, HIDE_PAGE = 26, PAD_PAGE = 27, TORRENT_PAGE = 28, LIGHT_COLOUR_PAGE = 29, LIGHT_LEVEL_PAGE = 30, WARN_PAGE = 31,
-	PAGES = 32 };
+enum { BUTTONS_PAGE = 24, VOLUME_PAGE = 25, HIDE_PAGE = 26, PAD_PAGE = 27, TORRENT_PAGE = 28, LIGHT_COLOUR_PAGE = 29, LIGHT_LEVEL_PAGE = 30, WARN_PAGE = 31, SPEAKER_PAGE = 32,
+	PAGES = 33 };
 // What would end an install in progress, and so is asked about first.
 enum { GUARD_NONE, GUARD_LAUNCH, GUARD_XEX, GUARD_REBOOT, GUARD_POWEROFF, GUARD_RESTART, GUARD_STOCK, GUARD_ESCAPE, GUARD_DELETE };
 // What the warning is about; what was agreed to and waits for the install to stop; and the menu the warning came over.
@@ -4470,7 +4630,7 @@ static void settings_sub_step(void);
 // Which of the settings' tabs a page belongs to, for the titles: a tile's own page, and the menus and pages over it.
 static int settings_tab_for(int page)
 {
-	if ((page == 0 && pad_sub) || page == LIGHT_COLOUR_PAGE || page == LIGHT_LEVEL_PAGE || page == BUTTONS_PAGE || page == 21)
+	if ((page == 0 && pad_sub) || page == LIGHT_COLOUR_PAGE || page == LIGHT_LEVEL_PAGE || page == SPEAKER_PAGE || page == BUTTONS_PAGE || page == 21)
 		return 0;
 	if (page == WARN_PAGE)
 		return guard_back == 4 || guard_back == 5 ? guard_back : 4;
@@ -4588,19 +4748,6 @@ static void draw_background(void)
 		for (int b = 0; b < BANDS; b++) {
 			const int32_t ya = (int32_t)screen_h * b / BANDS, yb = (int32_t)screen_h * (b + 1) / BANDS;
 			rect(0, ya, (int32_t)screen_w, yb - ya, mix_color(theme.grad_top, theme.grad_bottom, (float)b / (BANDS - 1)));
-		}
-		if (bg_index == BG_PS3) {
-			// Slow, soft ribbons of light across the blue, as the cross-media bar has.
-			const float w = (float)screen_w, h = (float)screen_h, t = glow_clock;
-			enum { RIBBONS = 3, SEGMENTS = 9 };
-			for (int k = 0; k < RIBBONS; k++) {
-				for (int i = 0; i < SEGMENTS; i++) {
-					const float x = w * ((float)i / (SEGMENTS - 1)) - 120.0f;
-					const float y = h * (0.40f + 0.16f * (float)k) +
-						h * 0.07f * sinf(t * (0.20f + 0.05f * (float)k) + (float)i * 0.75f + (float)k * 2.1f);
-					font_glow((int32_t)x, (int32_t)y, 240, 2, 70, 0x12FFFFFF);
-				}
-			}
 		}
 		return;
 	}
@@ -5104,6 +5251,10 @@ static void size_text(uint64_t bytes, char *out, size_t out_bytes)
 static float detail_e;
 // Whether the XboxUnity panel (unity_ui.h) is open over them.
 static bool upick_up;
+// The first two choices of the panel are not covers of XboxUnity's: a picture chosen from the drives, and Xbox Live's cover.
+// What the panel was closed on, for the details to act on.
+enum { UPICK_NONE, UPICK_MANUAL, UPICK_LIVE };
+static int upick_choice;
 // Where its pan puts it and the details, this frame (upick_step).
 static int32_t upick_dx, upick_details_dx;
 static float upick_alpha, upick_details_alpha = 1.0f;
@@ -5114,20 +5265,21 @@ static int detail_sel;
 static uint32_t detail_game;
 static bool detail_cover_custom, detail_art_custom;
 
-// The rows of the details' list.
+// What the rows of the details' list do.
 enum {
-	DETAIL_PICTURE,
-	DETAIL_UNITY,
-	DETAIL_LIVE,
-	DETAIL_LAUNCH_ART,
-	DETAIL_DOWNLOAD,
-	DETAIL_DEFAULT,
-	DETAIL_DELETE,
+	DETAIL_COVER,
+	DETAIL_LAUNCH,
 	DETAIL_HIDE,
 	DETAIL_MOVE,
+	DETAIL_UPDATE,
+	DETAIL_DELETE,
 	DETAIL_ROWS,
 };
 
+// The details' title update row (further down, with the installer's update code).
+static void tu_check(uint32_t game);
+static void tu_press(uint32_t game);
+static const char *tu_label(uint32_t game, const char **note);
 static void refresh_detail_flags(uint32_t game)
 {
 	char path[64];
@@ -5144,7 +5296,7 @@ static void refresh_detail_flags(uint32_t game)
 // right, on the grey, the game's cover and what the dashboard knows of it, and what the chosen thing does.
 static void draw_details(uint32_t game)
 {
-	enum { PW = 774, PH = 443, LIST_W = 360, SET_ROW = 49, BANDS = 24, ICON_PX = 27, ROWS = DETAIL_ROWS };
+	enum { PW = 774, PH = 443, LIST_W = 360, SET_ROW = 49, BANDS = 24, ICON_PX = 27 };
 	static const float TEXT = 0.93f;
 	const int32_t DESC_W = PW - LIST_W;
 	const float keep_alpha = g_alpha;
@@ -5159,13 +5311,19 @@ static void draw_details(uint32_t game)
 	const int32_t px = ((int32_t)screen_w - PW) / 2, py = ((int32_t)screen_h - PH) / 2 - 10;
 	// The list at the left.
 	rect(px, py, LIST_W, PH, COLOR_ROW_BG);
-	const char *const actions[ROWS] = { "Change cover art", "Choose XboxUnity art", "Use Xbox Live cover", "Change launch art",
-		"Force download cover", "Use the default art", "Delete from the console",
-		is_hidden(game) ? "Show on the main grid" : "Hide from the main grid",
-		is_app(game) ? "Move to games" : "Move to apps" };
-	static const int action_icons[ROWS] = { ICON_IMAGE, ICON_ALBUMS, ICON_IMAGE, ICON_IMAGE, ICON_ALBUMS, ICON_HOME, ICON_TRASH,
-		ICON_HIDE, ICON_GRID };
-	for (int i = 0; i < ROWS; i++) {
+	const char *update_note = "";
+	const char *const update_label = tu_label(game, &update_note);
+	const char *const actions[DETAIL_ROWS] = {
+		[DETAIL_UPDATE] = update_label,
+		[DETAIL_COVER] = "Change cover art",
+		[DETAIL_LAUNCH] = "Change launch art",
+		[DETAIL_HIDE] = is_hidden(game) ? "Show on the grid" : "Hide from the grid",
+		[DETAIL_MOVE] = is_app(game) ? "Move to games" : "Move to apps",
+		[DETAIL_DELETE] = "Delete from the console",
+	};
+	static const int action_icons[DETAIL_ROWS] = { [DETAIL_COVER] = ICON_IMAGE, [DETAIL_LAUNCH] = ICON_IMAGE, [DETAIL_HIDE] = ICON_HIDE,
+		[DETAIL_MOVE] = ICON_GRID, [DETAIL_DELETE] = ICON_TRASH, [DETAIL_UPDATE] = ICON_INSTALL };
+	for (int i = 0; i < DETAIL_ROWS; i++) {
 		const int32_t y = py + i * SET_ROW;
 		const bool on = i == detail_sel;
 		const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
@@ -5173,16 +5331,7 @@ static void draw_details(uint32_t game)
 		rect(px, y + SET_ROW - 1, LIST_W, 1, theme.row_line);
 		icon_draw(action_icons[i], px + 18, y + (SET_ROW - ICON_PX) / 2, ICON_PX, ICON_PX, ink);
 		txt_scaled(px + 18 + ICON_PX + 14, y + 32, FONT_MEDIUM, TEXT, ink, actions[i]);
-		if (i == DETAIL_DOWNLOAD && force_state == 1) {
-			// Dots after the name while it downloads, one, two, three and round again.
-			struct timespec now;
-			clock_gettime(CLOCK_MONOTONIC, &now);
-			const int phase = (int)(((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000) / 350 % 3);
-			txt_scaled(px + 18 + ICON_PX + 14 + font_width_scaled(FONT_MEDIUM, TEXT, actions[i]) + 8, y + 32, FONT_MEDIUM, TEXT, ink,
-				phase == 0 ? "..." : phase == 1 ? ".." : ".");
-		}
-	}
-	// The grey panel at the right.
+	}	// The grey panel at the right.
 	const int32_t rx = px + LIST_W;
 	for (int b = 0; b < BANDS; b++) {
 		const int32_t ya = py + PH * b / BANDS, yb = py + PH * (b + 1) / BANDS;
@@ -5239,8 +5388,12 @@ static void draw_details(uint32_t game)
 		txt_scaled(tx, line_y, FONT_SMALL, TEXT, mix_color(0xFFFFFFFF, theme.desc_bottom, 0.45f), fact_labels[i]);
 		txt_scaled(tx + 130, line_y, FONT_SMALL, TEXT, 0xFFFFFFFF, facts[i]);
 	}
-	// How the download of the art went, if that's the one chosen.
-	if (detail_sel == DETAIL_DOWNLOAD && force_state != 1 && force_note[0])
+	// How the download of the art went, if that's the one chosen; with the title update row chosen, what there is to say of it.
+	if (detail_sel == DETAIL_UPDATE && update_note[0])
+		txt_scaled(tx, py + PH - 14, FONT_SMALL, TEXT, 0xFFE8ECEC, update_note);
+	else if (force_state == 1)
+		txt_scaled(tx, py + PH - 14, FONT_SMALL, TEXT, 0xFFE8ECEC, "Downloading launch art...");
+	else if (force_note[0])
 		txt_scaled(tx, py + PH - 14, FONT_SMALL, TEXT, 0xFFE8ECEC, force_note);
 	// What the buttons do, under the panel's left corner.
 	if (detail_e > 0.5f && !upick_hinting) {
@@ -5480,7 +5633,7 @@ enum { FLY_MAX = 72 };
 
 // ---- choosing a picture for a game's launch screen, from any drive
 
-enum { BR_FILE, BR_DIR, BR_DRIVE, BR_RESET, BR_SELECT };
+enum { BR_FILE, BR_DIR, BR_DRIVE, BR_LIVE, BR_SELECT };
 typedef struct {
 	char name[48];
 	char target[256];
@@ -5523,16 +5676,17 @@ static void browser_enter(const char *path)
 	br_count = 0;
 	if (!path[0]) {
 		static const char *const roots[][2] = { { "hdd:/", "Hard drive" }, { "usb0:/", "USB drive 1" },
-			{ "usb1:/", "USB drive 2" }, { "game:/", "Dashboard folder" }, { "usb2:/", "USB drive 3" } };
+			{ "usb1:/", "USB drive 2" }, { "usb2:/", "USB drive 3" } };
 		for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) {
-			if (br_folder_mode && !strcmp(roots[i][0], "game:/"))
-				continue;
 			DIR *const dir = opendir(roots[i][0]);
 			if (!dir)
 				continue;
 			closedir(dir);
 			browser_add(roots[i][1], roots[i][0], BR_DRIVE);
 		}
+		// Choosing launch art: Xbox Live's is one more choice, under the drives.
+		if (!br_folder_mode && art_kind == 0)
+			browser_add("Xbox Live launch art", "", BR_LIVE);
 		return;
 	}
 	DIR *const dir = opendir(path);
@@ -5662,30 +5816,6 @@ static const char *apply_custom_art(int game, const char *path, int kind)
 	return problem;
 }
 
-// Gives a game back its own art, the cover and the launch art: what was downloaded for it is used, or fetched again.
-static void reset_custom_art(int game)
-{
-	char path[64];
-	cover_path(games[game].title_id, "bg", path, sizeof path);
-	(void)unlink(path);
-	cover_path(games[game].title_id, "bc", path, sizeof path);
-	(void)unlink(path);
-	cover_path(games[game].title_id, "cc", path, sizeof path);
-	(void)unlink(path);
-	const uint32_t id = games[game].title_id;
-	(void)pthread_mutex_lock(&unity_lock);
-	unity_unmark(id, "xl");
-	unity_unmark(id, "xun");
-	// A cover the user picked goes too, and the default one is fetched again.
-	if (unity_marked(id, "xum")) {
-		unity_unmark(id, "xum");
-		unity_unmark(id, "xu");
-	}
-	(void)pthread_mutex_unlock(&unity_lock);
-	reload_cover(game);
-	refresh_covers();
-}
-
 // Has the game show Xbox Live's cover, until the user chooses otherwise.
 static void use_live_cover(int game)
 {
@@ -5714,6 +5844,8 @@ typedef struct {
 	// How many discs the package holds: a game of several has a header for each in the folder of the game itself.
 	int discs;
 	uint64_t bytes;
+	// A title update that is a file of its own (path is the file), not a folder of packages.
+	bool update;
 } GodPkg;
 enum { GOD_MAX = 36, GOD_COPY_BUFFER = 1024 * 1024 };
 static GodPkg god_pkgs[GOD_MAX];
@@ -5865,6 +5997,130 @@ static int god_count_discs(const char *title_dir)
 	return discs ? discs : 1;
 }
 
+// A file on a drive that is a title update, whatever it is called: its header (LIVE, PIRS or CON) says the content is of type
+// 000B0000 (at 0x344) and whose game it is (title ID at 0x360), and has the name of the update at 0x411 and of the game at 0x1691.
+// Only files with no extension are looked at (updates are named like tu00000001_00000000), so that a drive of other files isn't
+// opened one by one; the exception is a name that starts with "tu" (as the update of Resident Evil 6 downloaded from Live,
+// TU_11K620P_000000C000000.00000000001G3, is named, with a dot in it).
+enum { UPDATE_TYPE = 0x000B0000, UPDATE_NAME_MAX = 42 };
+
+// The name an update gets on the hard drive. One downloaded under a Live name (TU_...) is not picked up by XAM under it (Resident
+// Evil 6, 2026-12-16): it is named tu<version>_00000000, the version from its header, as the updates that do work are. Any other
+// name is kept, as is a TU_ one whose header can't be read.
+static void update_target_name(const char *file_path, const char *file_name, char out[UPDATE_NAME_MAX + 1])
+{
+	snprintf(out, UPDATE_NAME_MAX + 1, "%.42s", file_name);
+	if (strncasecmp(file_name, "TU_", 3) != 0)
+		return;
+	const int fd = open(file_path, O_RDONLY);
+	if (fd < 0)
+		return;
+	uint8_t header[0x35C];
+	const ssize_t got = read(fd, header, sizeof header);
+	close(fd);
+	if (got == (ssize_t)sizeof header)
+		snprintf(out, UPDATE_NAME_MAX + 1, "tu%08x_00000000", (unsigned)be32(header + 0x358));
+}
+
+static bool god_read_update(const char *file_path, const char *file_name, GodPkg *pkg)
+{
+	if ((strchr(file_name, '.') && strncasecmp(file_name, "tu", 2) != 0) || strlen(file_name) > UPDATE_NAME_MAX)
+		return false;
+	struct stat info;
+	if (stat(file_path, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0x1800)
+		return false;
+	uint8_t *const header = malloc(0x1800);
+	if (!header)
+		return false;
+	bool found = false;
+	const int fd = open(file_path, O_RDONLY);
+	if (fd >= 0) {
+		const ssize_t got = read(fd, header, 0x1800);
+		close(fd);
+		if (got == 0x1800 && (!memcmp(header, "LIVE", 4) || !memcmp(header, "PIRS", 4) || !memcmp(header, "CON ", 4)) &&
+			be32(header + 0x344) == UPDATE_TYPE && be32(header + 0x360) != 0) {
+			pkg->title_id = be32(header + 0x360);
+			// Which game and which update: "Minecraft Title Update", or "Halo 3: Title Update 5" where the update's own name doesn't
+			// say the game. (The header's version field is only the package's own counter, so no number is shown.)
+			char game[96], update[96];
+			utf16be_to_utf8(header + 0x1691, 0x40, game, sizeof game);
+			utf16be_to_utf8(header + 0x411, 0x40, update, sizeof update);
+			if (!update[0])
+				snprintf(update, sizeof update, "Title update");
+			if (!game[0])
+				snprintf(game, sizeof game, "%08X", (unsigned)pkg->title_id);
+			if (strstr(update, game))
+				snprintf(pkg->name, sizeof pkg->name, "%.100s", update);
+			else
+				snprintf(pkg->name, sizeof pkg->name, "%.40s: %.80s", game, update);
+			pkg->bytes = (uint64_t)info.st_size;
+			pkg->update = true;
+			found = true;
+		}
+	}
+	free(header);
+	return found;
+}
+
+// A title update packed as a folder of its own, as downloaded: <title ID>/000B0000/tu..., with no other content type beside it.
+// It is a title update and not a game: it is shown as one, the installed check is for its file and not for the game's folder
+// (which exists already), and it gets no add-ons. The folder is copied as it is, since it already has the layout of Content.
+static bool god_read_update_folder(const char *folder, GodPkg *pkg)
+{
+	DIR *const types = opendir(folder);
+	if (!types)
+		return false;
+	bool update_type = false, other_type = false;
+	struct dirent *type;
+	while ((type = readdir(types)) != NULL) {
+		char type_path[600];
+		if (!is_hex8(type->d_name) || snprintf(type_path, sizeof type_path, "%s/%s", folder, type->d_name) >= (int)sizeof type_path ||
+			!is_dir_path(type_path))
+			continue;
+		if (strtoul(type->d_name, NULL, 16) == UPDATE_TYPE)
+			update_type = true;
+		else
+			other_type = true;
+	}
+	closedir(types);
+	if (!update_type || other_type)
+		return false;
+	char update_folder[600];
+	snprintf(update_folder, sizeof update_folder, "%s/%08X", folder, (unsigned)UPDATE_TYPE);
+	DIR *const files = opendir(update_folder);
+	if (!files)
+		return false;
+	bool found = false, renamed = false;
+	char found_path[660];
+	struct dirent *file;
+	while (!found && (file = readdir(files)) != NULL) {
+		char file_path[660];
+		if (file->d_name[0] == '.' || snprintf(file_path, sizeof file_path, "%s/%s", update_folder, file->d_name) >= (int)sizeof file_path)
+			continue;
+		if (god_read_update(file_path, file->d_name, pkg)) {
+			char name[UPDATE_NAME_MAX + 1], installed[120];
+			update_target_name(file_path, file->d_name, name);
+			renamed = strcmp(name, file->d_name) != 0;
+			snprintf(installed, sizeof installed, "hdd:/Content/0000000000000000/%08X/%08X/%s", (unsigned)pkg->title_id,
+				(unsigned)UPDATE_TYPE, name);
+			struct stat there;
+			pkg->installed = stat(installed, &there) == 0;
+			memcpy(found_path, file_path, sizeof found_path);
+			found = true;
+		}
+	}
+	closedir(files);
+	// One that must be renamed is installed as a file of its own, not as a tree.
+	if (found && renamed) {
+		if (snprintf(pkg->path, sizeof pkg->path, "%s", found_path) >= (int)sizeof pkg->path)
+			return false;
+	} else if (found) {
+		snprintf(pkg->path, sizeof pkg->path, "%s", folder);
+		pkg->bytes = tree_bytes(folder, 0);
+	}
+	return found;
+}
+
 static void god_walk(const char *path, int depth)
 {
 	DIR *const dir = opendir(path);
@@ -5881,10 +6137,32 @@ static void god_walk(const char *path, int depth)
 		char sub[560];
 		if (snprintf(sub, sizeof sub, "%s%s%s", path, path[strlen(path) - 1] == '/' ? "" : "/", entry->d_name) >= (int)sizeof sub)
 			continue;
-		if (!is_dir_path(sub))
+		if (!is_dir_path(sub)) {
+			GodPkg *const pkg = &god_pkgs[god_count];
+			memset(pkg, 0, sizeof *pkg);
+			if (god_read_update(sub, entry->d_name, pkg)) {
+				snprintf(pkg->path, sizeof pkg->path, "%s", sub);
+				pkg->discs = 1;
+				char name[UPDATE_NAME_MAX + 1], installed[120];
+				update_target_name(sub, entry->d_name, name);
+				snprintf(installed, sizeof installed, "hdd:/Content/0000000000000000/%08X/%08X/%s", (unsigned)pkg->title_id,
+					(unsigned)UPDATE_TYPE, name);
+				struct stat there;
+				pkg->installed = stat(installed, &there) == 0;
+				__sync_synchronize();
+				god_count++;
+			}
 			continue;
+		}
 		if (is_hex8(entry->d_name) && has_type_folder(sub)) {
 			GodPkg *const pkg = &god_pkgs[god_count];
+			memset(pkg, 0, sizeof *pkg);
+			if (god_read_update_folder(sub, pkg)) {
+				pkg->discs = 1;
+				__sync_synchronize();
+				god_count++;
+				continue;
+			}
 			memset(pkg, 0, sizeof *pkg);
 			snprintf(pkg->path, sizeof pkg->path, "%s", sub);
 			god_read_name(sub, pkg);
@@ -6148,6 +6426,232 @@ static int addons_install_title(uint32_t title_id)
 	return result;
 }
 
+// A title update: the one file, into the 000B0000 folder of its game, under its own name (a Live name is changed:
+// update_target_name).
+static bool god_copy_update(const GodPkg *pkg, const char *target, uint8_t *buffer)
+{
+	const char *const slash = strrchr(pkg->path, '/');
+	const char *const file = slash ? slash + 1 : pkg->path;
+	char folder[160], to[220], name[UPDATE_NAME_MAX + 1];
+	update_target_name(pkg->path, file, name);
+	if (snprintf(folder, sizeof folder, "%s/%08X", target, (unsigned)UPDATE_TYPE) >= (int)sizeof folder ||
+		snprintf(to, sizeof to, "%s/%s", folder, name) >= (int)sizeof to) {
+		snprintf(god_message, sizeof god_message, "The file's name is too long");
+		return false;
+	}
+	if (mkdir(target, 0777) == 0)
+		god_made_add(target, true);
+	if (mkdir(folder, 0777) == 0)
+		god_made_add(folder, true);
+	struct stat info;
+	if (stat(pkg->path, &info) != 0) {
+		snprintf(god_message, sizeof god_message, "Can't read %.60s", file);
+		return false;
+	}
+	return god_copy_file(pkg->path, to, (uint64_t)info.st_size, buffer);
+}
+
+// ---- the details' title update row
+//
+// XAM doesn't apply an update under a Live name (TU_...). The row says whether the game's update on the hard drive is named as
+// XAM takes it (tu<version>_<8 digits>), and converts one that isn't: a copy of the original goes to tu_backup in the
+// dashboard's folder, then the file is renamed where it is. All of it runs on a thread of its own, one job at a time.
+enum { TU_IDLE, TU_CHECKING, TU_NONE, TU_OK, TU_CONVERT, TU_COPYING, TU_DONE, TU_FAILED };
+static int tu_state;
+static uint32_t tu_title;
+static char tu_from[UPDATE_NAME_MAX + 1], tu_to[UPDATE_NAME_MAX + 1];
+
+static bool tu_standard_name(const char *name)
+{
+	if (strlen(name) != 19 || strncasecmp(name, "tu", 2) != 0 || name[10] != '_')
+		return false;
+	for (int i = 2; i < 19; i++)
+		if (i != 10 && !isxdigit((unsigned char)name[i]))
+			return false;
+	return true;
+}
+
+static void tu_folder(char *path, size_t size)
+{
+	snprintf(path, size, "hdd:/Content/0000000000000000/%08X/%08X", (unsigned)tu_title, (unsigned)UPDATE_TYPE);
+}
+
+// The version in the header of an update of the game, false if the file isn't one.
+static bool tu_version(const char *path, uint32_t *version)
+{
+	uint8_t header[0x364];
+	const int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return false;
+	const ssize_t got = read(fd, header, sizeof header);
+	close(fd);
+	if (got != (ssize_t)sizeof header || (memcmp(header, "LIVE", 4) && memcmp(header, "PIRS", 4) && memcmp(header, "CON ", 4)) ||
+		be32(header + 0x344) != UPDATE_TYPE || be32(header + 0x360) != tu_title)
+		return false;
+	*version = be32(header + 0x358);
+	return true;
+}
+
+// What the folder holds: an update to convert only if it is newer than every one that is named right.
+static int tu_scan(void)
+{
+	char folder[96];
+	tu_folder(folder, sizeof folder);
+	DIR *const dir = opendir(folder);
+	if (!dir)
+		return TU_NONE;
+	bool good = false, other = false;
+	uint32_t good_version = 0, other_version = 0;
+	struct dirent *entry;
+	while ((entry = readdir(dir)) != NULL) {
+		char path[360];
+		uint32_t version;
+		if (entry->d_name[0] == '.' || strlen(entry->d_name) > UPDATE_NAME_MAX ||
+			snprintf(path, sizeof path, "%s/%.255s", folder, entry->d_name) >= (int)sizeof path || !tu_version(path, &version))
+			continue;
+		if (tu_standard_name(entry->d_name)) {
+			if (!good || version > good_version)
+				good_version = version;
+			good = true;
+		} else if (!other || version > other_version) {
+			other = true;
+			other_version = version;
+			snprintf(tu_from, sizeof tu_from, "%.42s", entry->d_name);
+		}
+	}
+	closedir(dir);
+	if (other && (!good || other_version > good_version)) {
+		snprintf(tu_to, sizeof tu_to, "tu%08x_00000000", (unsigned)other_version);
+		return TU_CONVERT;
+	}
+	return good ? TU_OK : TU_NONE;
+}
+
+// A whole copy, or none: written under another name and renamed when every byte is there.
+static bool tu_backup(const char *from, const char *folder, const char *name)
+{
+	char part[200], to[200];
+	snprintf(part, sizeof part, "%s/backup.part", folder);
+	snprintf(to, sizeof to, "%s/%s", folder, name);
+	enum { CHUNK = 256 * 1024 };
+	uint8_t *const buffer = malloc(CHUNK);
+	const int in = buffer ? open(from, O_RDONLY) : -1;
+	const int out = in >= 0 ? open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
+	bool ok = out >= 0;
+	uint64_t total = 0;
+	while (ok) {
+		const ssize_t got = read(in, buffer, CHUNK);
+		if (got <= 0) {
+			ok = got == 0;
+			break;
+		}
+		ok = write(out, buffer, (size_t)got) == got;
+		total += (uint64_t)got;
+	}
+	if (out >= 0 && close(out) != 0)
+		ok = false;
+	if (in >= 0)
+		close(in);
+	free(buffer);
+	struct stat info;
+	ok = ok && stat(from, &info) == 0 && (uint64_t)info.st_size == total;
+	if (ok) {
+		(void)unlink(to);
+		ok = rename(part, to) == 0;
+	}
+	if (!ok)
+		(void)unlink(part);
+	return ok;
+}
+
+static bool tu_convert(void)
+{
+	char folder[96], from[200], to[200], backup[96];
+	tu_folder(folder, sizeof folder);
+	snprintf(from, sizeof from, "%s/%s", folder, tu_from);
+	snprintf(to, sizeof to, "%s/%s", folder, tu_to);
+	struct stat there;
+	if (stat(to, &there) == 0)
+		return false;
+	(void)mkdir("hdd:/PeerPressure/Metrodash/tu_backup", 0777);
+	snprintf(backup, sizeof backup, "hdd:/PeerPressure/Metrodash/tu_backup/%08X", (unsigned)tu_title);
+	(void)mkdir(backup, 0777);
+	const bool ok = tu_backup(from, backup, tu_from) && rename(from, to) == 0;
+	xsdk_log_write("update: %08X %s to %s: %s", (unsigned)tu_title, tu_from, tu_to, ok ? "converted" : "failed");
+	return ok;
+}
+
+static void *tu_thread(void *argument)
+{
+	(void)argument;
+	const int result = __atomic_load_n(&tu_state, __ATOMIC_ACQUIRE) == TU_COPYING ? tu_convert() ? TU_DONE : TU_FAILED : tu_scan();
+	__atomic_store_n(&tu_state, result, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void tu_start(int job)
+{
+	__atomic_store_n(&tu_state, job, __ATOMIC_RELEASE);
+	pthread_attr_t attributes;
+	pthread_t thread;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, 128 * 1024);
+	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&thread, &attributes, tu_thread, NULL) != 0)
+		__atomic_store_n(&tu_state, TU_FAILED, __ATOMIC_RELEASE);
+	pthread_attr_destroy(&attributes);
+}
+
+// Looks again when the details open. Left alone while a job runs.
+static void tu_check(uint32_t game)
+{
+	const int state = __atomic_load_n(&tu_state, __ATOMIC_ACQUIRE);
+	if (state == TU_CHECKING || state == TU_COPYING || games[game].folder)
+		return;
+	tu_title = games[game].title_id;
+	tu_start(TU_CHECKING);
+}
+
+static void tu_press(uint32_t game)
+{
+	if (tu_title == games[game].title_id && __atomic_load_n(&tu_state, __ATOMIC_ACQUIRE) == TU_CONVERT && !games[game].folder)
+		tu_start(TU_COPYING);
+	else
+		tu_check(game);
+}
+
+static const char *tu_label(uint32_t game, const char **note)
+{
+	if (games[game].folder) {
+		*note = "Not checked for folder games";
+		return "Title update";
+	}
+	if (tu_title != games[game].title_id)
+		return "Title update";
+	switch (__atomic_load_n(&tu_state, __ATOMIC_ACQUIRE)) {
+	case TU_CHECKING:
+		return "Title update: checking...";
+	case TU_NONE:
+		return "Title update: none";
+	case TU_OK:
+		return "Title update: compatible";
+	case TU_CONVERT:
+		*note = "Press A. The original is kept in tu_backup.";
+		return "Convert title update";
+	case TU_COPYING:
+		*note = "Don't turn the console off.";
+		return "Converting update...";
+	case TU_DONE:
+		*note = "The original is in tu_backup.";
+		return "Title update: converted";
+	case TU_FAILED:
+		*note = "Not converted. Press A to check again.";
+		return "Conversion failed";
+	default:
+		return "Title update";
+	}
+}
+
 static void *god_copy_thread(void *argument)
 {
 	(void)argument;
@@ -6168,7 +6672,8 @@ static void *god_copy_thread(void *argument)
 	god_made = calloc(GOD_MADE_MAX, sizeof *god_made);
 	god_made_count = 0;
 	god_made_full = false;
-	const bool ok = god_copy_tree(pkg.path, target, buffer, 0);
+	// A title update that is a file of its own is copied into the 000B0000 folder; one packed as a folder is copied as a tree.
+	const bool ok = pkg.update && !is_dir_path(pkg.path) ? god_copy_update(&pkg, target, buffer) : god_copy_tree(pkg.path, target, buffer, 0);
 	free(buffer);
 	if (!ok) {
 		// A folder this copy made goes whole; one that was there before (another disc, say) only loses what the copy added.
@@ -6182,7 +6687,7 @@ static void *god_copy_thread(void *argument)
 	god_made = NULL;
 	xsdk_log_write("install: %s (%llu of %llu bytes)", ok ? "done" : god_cancel ? "cancelled" : "failed",
 		(unsigned long long)god_done, (unsigned long long)god_total);
-	const int addons = ok ? addons_install_title(pkg.title_id) : 0;
+	const int addons = ok && !pkg.update ? addons_install_title(pkg.title_id) : 0;
 	god_state = ok ? addons == 0 ? GOD_DONE : addons == -2 ? GOD_CANCELLED : GOD_FAILED : god_cancel ? GOD_CANCELLED : GOD_FAILED;
 	return NULL;
 }
@@ -6195,7 +6700,7 @@ static void god_install_begin(void)
 	god_cancel = false;
 	addons_state = 0;
 	god_done = 0;
-	god_total = tree_bytes(cur_pkg.path, 0);
+	god_total = cur_pkg.update ? cur_pkg.bytes : tree_bytes(cur_pkg.path, 0);
 	god_started = time(NULL);
 	god_state = GOD_COPYING;
 	pthread_t thread;
@@ -6251,6 +6756,13 @@ static bool ends_with_nocase(const char *s, const char *tail)
 {
 	const size_t n = strlen(s), m = strlen(tail);
 	return n >= m && strcasecmp(s + n - m, tail) == 0;
+}
+
+// What an archive is called in the list, from its file's name.
+static const char *archive_tag(const char *path)
+{
+	return ends_with_nocase(path, ".7z") || ends_with_nocase(path, ".7z.0") ? "7Z" :
+		ends_with_nocase(path, ".rar") ? "RAR" : "ZIP";
 }
 
 // The disc a file's name says it is ("Disc 2", "(Disc 2)", "disk2"), 0 if it doesn't say.
@@ -6328,7 +6840,9 @@ static void iso_walk(const char *path, int depth)
 		const bool whole = ends_with_nocase(entry->d_name, ".iso");
 		const bool first_part = ends_with_nocase(entry->d_name, ".iso.0");
 		// A zip that is whole, or the first piece of one that was saved split.
-		const bool zipped = ends_with_nocase(entry->d_name, ".zip") || ends_with_nocase(entry->d_name, ".zip.0");
+		const bool zipped = ends_with_nocase(entry->d_name, ".zip") || ends_with_nocase(entry->d_name, ".zip.0") ||
+			ends_with_nocase(entry->d_name, ".7z") || ends_with_nocase(entry->d_name, ".7z.0") ||
+				ends_with_nocase(entry->d_name, ".rar");
 		struct stat info;
 		const int stat_result = stat(sub, &info);
 		// A file past 2 GB can fail to stat with 32-bit sizes: one that is named like an image or a zip is still tried (opened by the
@@ -6685,7 +7199,7 @@ static int zip_install(const IsoItem *item)
 		delete_tree(ZIP_WORK_DIR, 0);
 		// Unpacking gets a processor core of its own: the hashing and writing go on beside it.
 		HANDLE thread;
-		if (!NT_SUCCESS(xsdk_thread_create_on(&thread, 128 * 1024, zip_unpack_thread, &pipe, 4))) {
+		if (!NT_SUCCESS(xsdk_thread_create_on(&thread, 512 * 1024, zip_unpack_thread, &pipe, 4))) {
 			snprintf(iso_progress.message, sizeof iso_progress.message, "Can't start the unpacking");
 		} else {
 			const Iso2GodStream stream = { zip_stream_read, &pipe, entries[item->entry].bytes };
@@ -6874,6 +7388,8 @@ typedef struct {
 	uint32_t title_id;
 	int parts;
 	bool zip;
+	// A title update that is a file of its own.
+	bool update;
 	int entry;
 	uint64_t bytes;
 } QueueItem;
@@ -6895,6 +7411,7 @@ static bool inst_row_item(int row, QueueItem *out)
 		snprintf(out->name, sizeof out->name, "%.47s", pkg->name);
 		out->title_id = pkg->title_id;
 		out->bytes = pkg->bytes;
+		out->update = pkg->update;
 		return true;
 	}
 	if (row >= god_count && row - god_count < iso_count) {
@@ -6992,6 +7509,7 @@ static void queue_start_head(void)
 		snprintf(cur_pkg.name, sizeof cur_pkg.name, "%s", item->name);
 		cur_pkg.title_id = item->title_id;
 		cur_pkg.bytes = item->bytes;
+		cur_pkg.update = item->update;
 		install_kind = 0;
 		god_install_begin();
 	}
@@ -7315,8 +7833,8 @@ static int fly_items(int cat, FlyItem *out, bool pad_connected, bool confirming)
 			"How bright the controller's light is. Disabled turns its lights off.", 0, ICON_PALETTE);
 		if (!pad_open.ds5)
 			return 2;
-		fly_set(&out[2], "Controller speaker", ds_speaker ? "On" : "Off",
-			"Play the console's sound through the DualSense's speaker, on a USB cable. Headphones in the controller work either way. Click the right side of the touchpad for louder, the left side for quieter: the speaker and the headphones each keep their own volume.",
+		fly_set(&out[2], "Controller speaker", ds_speaker == 2 ? "USB only" : ds_speaker == 1 ? "USB and Bluetooth" : "Off",
+			"Play the console's sound through the DualSense's speaker. USB only keeps the sound off Bluetooth, which keeps the controls quicker; headphones then work on the cable only. Off leaves the speaker silent, and headphones in the controller still work. Click the right side of the touchpad for louder, the left side for quieter: the speaker and the headphones each keep their own volume.",
 			0, ICON_SPEAKER);
 		return 3;
 	}
@@ -7333,6 +7851,11 @@ static int fly_items(int cat, FlyItem *out, bool pad_connected, bool confirming)
 			fly_set(&out[i], level_names[i], i == level ? "Current" : "", "", 0, ICON_PALETTE);
 		return LIGHT_LEVELS;
 	}
+	case SPEAKER_PAGE:
+		fly_set(&out[0], "USB only", ds_speaker == 2 ? "Current" : "", "The sound goes to the controller on a USB cable only. Nothing is sent over Bluetooth, so the controls are quicker.", 0, ICON_SPEAKER);
+		fly_set(&out[1], "USB and Bluetooth", ds_speaker == 1 ? "Current" : "", "The sound goes to the controller on a USB cable, and over Bluetooth too.", 0, ICON_SPEAKER);
+		fly_set(&out[2], "Off", ds_speaker == 0 ? "Current" : "", "The speaker stays silent. Headphones in the controller still work.", 0, ICON_SPEAKER);
+		return 3;
 	case 21:
 		return 0;
 	case 1: {
@@ -7413,7 +7936,7 @@ static int fly_items(int cat, FlyItem *out, bool pad_connected, bool confirming)
 			fly_set(&out[i], br_entries[i].name,
 				br_entries[i].kind == BR_DIR || br_entries[i].kind == BR_DRIVE ? "Open" : "",
 				br_entries[i].kind == BR_SELECT ? "Look for games and disc images in the folder that is open." : "", 0,
-				br_entries[i].kind == BR_FILE ? ICON_IMAGE : br_entries[i].kind == BR_RESET || br_entries[i].kind == BR_SELECT ? ICON_HOME : ICON_ALBUMS);
+				br_entries[i].kind == BR_FILE ? ICON_IMAGE : br_entries[i].kind == BR_SELECT ? ICON_HOME : br_entries[i].kind == BR_LIVE ? ICON_IMAGE : ICON_ALBUMS);
 		return br_count;
 	case 7:
 		for (int i = 0; i < (int)ACCENT_COUNT; i++)
@@ -7568,9 +8091,9 @@ fly_set(&out[0], "Reboot now", "", "Restarts the console. Anything open is close
 			if (at == 0 && queue_running)
 				snprintf(value, sizeof value, "Installing%c", FLY_DOTS_MARK);
 			else if (at >= 0)
-				snprintf(value, sizeof value, "%s  Queued %d", item.zip ? "ZIP" : item.iso ? "ISO" : "GOD", queue_running ? at : at + 1);
+				snprintf(value, sizeof value, "%s  Queued %d", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", queue_running ? at : at + 1);
 			else
-				snprintf(value, sizeof value, "%s%s  %s%s", item.zip ? "ZIP" : item.iso ? "ISO" : "GOD", extra, size,
+				snprintf(value, sizeof value, "%s%s  %s%s", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", extra, size,
 					(item.iso ? iso_items[i - god_count].installed : god_pkgs[i].installed) ? "  Installed" : "");
 			fly_set(&out[i], item.name, value, "", 0, at >= 0 ? ICON_CHECK : item.iso ? ICON_DISC : ICON_ALBUMS);
 			static char whole[FLY_MAX][256];
@@ -7613,13 +8136,13 @@ fly_set(&out[0], "Reboot now", "", "Restarts the console. Anything open is close
 		fly_set(&out[0], "Restart dashboard", "", "Start the dashboard again.", 0, ICON_HOME);
 		fly_set(&out[1], "Open the stock dashboard", stock_note,
 			"Start the Microsoft dashboard this once. The console starts this dashboard again the next time.", 0, ICON_HOME);
-		fly_set(&out[2], "Reboot console", "", "Restart the whole console. A menu asks first.", 0, ICON_POWER);
-fly_set(&out[3], "Turn off console", "", "Switch the console off. A menu asks first.", 0, ICON_POWER);
-		fly_set(&out[4], "Sync the time", time_note,
+		fly_set(&out[2], "Sync the time", time_note,
 			"Set the console's clock from an internet time server, once. The time zone stays as the console has it.", 0, ICON_SERVER);
-		fly_set(&out[5], "Logging", logging_on() ? "On" : "Off",
+		fly_set(&out[3], "Logging", logging_on() ? "On" : "Off",
 			"Write log files, which help to find faults. Off writes none, by the dashboard or its drivers. Logs already written are kept.",
 			0, ICON_FOLDER);
+		fly_set(&out[4], "Reboot console", "", "Restart the whole console. A menu asks first.", 0, ICON_POWER);
+		fly_set(&out[5], "Turn off console", "", "Switch the console off. A menu asks first.", 0, ICON_POWER);
 		return 6;
 	}
 }
@@ -7652,6 +8175,19 @@ static bool fly_activate(int cat, int index, bool *confirming)
 		light_set(pad_open.id, cat == LIGHT_COLOUR_PAGE ? index : colour, cat == LIGHT_LEVEL_PAGE ? index : level);
 		return false;
 	}
+	case SPEAKER_PAGE:
+		ds_speaker = index == 0 ? 2 : index == 1 ? 1 : 0;
+		if (ds_speaker == 0) {
+			(void)unlink("game:/bluetooth_speaker.txt");
+		} else {
+			const int sfd = open("game:/bluetooth_speaker.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+			if (sfd >= 0) {
+				if (ds_speaker == 2)
+					(void)!write(sfd, "u", 1);
+				close(sfd);
+			}
+		}
+		return false;
 	case BUTTONS_PAGE:
 		pad_playstation = index == 1;
 		save_buttons();
@@ -7702,15 +8238,15 @@ static bool fly_activate(int cat, int index, bool *confirming)
 		refresh_covers();
 		return false;
 	case 5:
-		if (index == 5) {
+		if (index == 3) {
 			(void)logging_set(!logging_on());
 			return false;
 		}
-		if (index == 4) {
+		if (index == 2) {
 			time_sync_begin();
 			return false;
 		}
-		if (index == 2)
+		if (index >= 4)
 			return false;
 		if (index == 0) {
 			xsdk_log_write("dash: a restart was asked for");
@@ -7740,7 +8276,7 @@ static void draw_settings_page_for(int page, uint32_t forced_sel)
 	const int count = fly_items(page, items, ui_pad_connected, ui_confirming);
 	fly_drawing_page = false;
 	// While a choice menu is open over the colours page, the row it was opened from stays chosen here.
-	const uint32_t shown_sel = forced_sel != 0xFFFFFFFFu ? forced_sel : flyout == LIGHT_COLOUR_PAGE ? 0u : flyout == LIGHT_LEVEL_PAGE ? 1u : flyout == WARN_PAGE ? guard_back_sel : flyout == BUTTONS_PAGE ? 2u : flyout == VOLUME_PAGE ? 1u : flyout == 17 ? 1u : flyout == 18 ? 2u : flyout == 19 ? 2u : flyout == 23 ? 3u : flyout == 20 ? 0u : flyout == 21 ? 3u : flyout >= 9 ? 2u : flyout >= 6 ? (uint32_t)(flyout - 6) : fly_sel;
+	const uint32_t shown_sel = forced_sel != 0xFFFFFFFFu ? forced_sel : flyout == LIGHT_COLOUR_PAGE ? 0u : flyout == LIGHT_LEVEL_PAGE ? 1u : flyout == SPEAKER_PAGE ? 2u : flyout == WARN_PAGE ? guard_back_sel : flyout == BUTTONS_PAGE ? 2u : flyout == VOLUME_PAGE ? 1u : flyout == 17 ? 1u : flyout == 18 ? 2u : flyout == 19 ? 4u : flyout == 23 ? 5u : flyout == 20 ? 0u : flyout == 21 ? 3u : flyout >= 9 ? 2u : flyout >= 6 ? (uint32_t)(flyout - 6) : fly_sel;
 	const uint32_t chosen = shown_sel < (uint32_t)count ? shown_sel : 0;
 	const int32_t x0 = ((int32_t)screen_w - LIST_W - DESC_W) / 2, y0 = PAGE_TOP;
 	rect(x0, y0, LIST_W, PANEL_H, COLOR_ROW_BG);
@@ -8595,14 +9131,14 @@ static void draw_play_window(int32_t gx, int32_t gy, int32_t gw, int32_t gh)
 			const bool on = i == add_sel;
 			const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
 			const int at = queue_index_of(&item);
-			char size[24], value[40];
+			char size[24], value[48];
 			format_size(item.bytes, size, sizeof size);
 			if (at == 0 && queue_running)
 				snprintf(value, sizeof value, "Installing");
 			else if (at >= 0)
 				snprintf(value, sizeof value, "Queued %d", queue_running ? at : at + 1);
 			else
-				snprintf(value, sizeof value, "%s  %s%s", item.zip ? "ZIP" : item.iso ? "ISO" : "GOD", size,
+				snprintf(value, sizeof value, "%s  %s%s", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", size,
 					(item.iso ? iso_items[i - god_count].installed : god_pkgs[i].installed) ? "  Installed" : "");
 			rect(gx, y, gw, ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
 			rect(gx, y + ROW - 1, gw, 1, theme.row_line);
@@ -9200,7 +9736,7 @@ static void draw_popup(void)
 		const size_t length = strlen(br_path);
 		snprintf(title, sizeof title, "%s%.40s", length > 40 ? "..." : "", br_path + (length > 40 ? length - 40 : 0));
 	} else {
-		snprintf(title, sizeof title, "%s", popup_page == LIGHT_COLOUR_PAGE ? "Light colour" : popup_page == LIGHT_LEVEL_PAGE ? "Light brightness" : popup_page == WARN_PAGE ? "A game is being installed" : popup_page == HIDE_PAGE ? games[hide_tile].name : popup_page == BUTTONS_PAGE ? "Button style" : popup_page == VOLUME_PAGE ? "Volume" : popup_page == 6 ? "Presets" : popup_page == 7 ? "Tile colour" :
+		snprintf(title, sizeof title, "%s", popup_page == LIGHT_COLOUR_PAGE ? "Light colour" : popup_page == LIGHT_LEVEL_PAGE ? "Light brightness" : popup_page == SPEAKER_PAGE ? "Controller speaker" : popup_page == WARN_PAGE ? "A game is being installed" : popup_page == HIDE_PAGE ? games[hide_tile].name : popup_page == BUTTONS_PAGE ? "Button style" : popup_page == VOLUME_PAGE ? "Volume" : popup_page == 6 ? "Presets" : popup_page == 7 ? "Tile colour" :
 			popup_page == 8 ? "Background" : popup_page == 9 ? "Choose a game" : popup_page == 14 ? "Where to look" : popup_page == 11 ? "Autoinstaller" : popup_page == 23 ? "Turn off the console?" : popup_page == 20 ? "Turn Bluetooth off?" : popup_page == 19 ? "Reboot the console?" : popup_page == 18 ? "Bluetooth devices" : popup_page == 17 ? "Bluetooth dongle" : popup_page == 15 ? "Delete this game?" : "Choose a picture");
 	}
 	if (popup_page == 18 && (!strcmp(bt_scan, "searching") || !strcmp(bt_scan, "naming"))) {
@@ -9260,6 +9796,47 @@ static void draw_popup(void)
 enum { LIB_COLS = 5, LIB_W = TILE_W, LIB_H = TILE_H, LIB_GAP = GAP, LIB_VISIBLE = 2 };
 static uint32_t lib_list[MAX_GAMES];
 static uint32_t lib_count;
+
+// Going into the hidden folder and out again swaps one list for the other the way the library comes in: the list that was there
+// goes up (dir 1) or down (dir -1) as it fades, and the new one comes from the other side. lib_swap runs from 0 to 1.
+static uint32_t lib_old[MAX_GAMES];
+static uint32_t lib_old_count, lib_old_sel;
+static float lib_old_scroll, lib_swap = 1.0f;
+static int lib_swap_dir;
+
+static void lib_snapshot(uint32_t sel, float scroll, int dir)
+{
+	memcpy(lib_old, lib_list, sizeof lib_old);
+	lib_old_count = lib_count;
+	lib_old_sel = sel;
+	lib_old_scroll = scroll;
+	lib_swap = 0.0f;
+	lib_swap_dir = dir;
+}
+
+// Fills the library's list: the games' or the apps', ending in the Hidden tile if anything is hidden, or the hidden ones.
+static void library_fill(bool apps, bool hidden)
+{
+	lib_count = 0;
+	snprintf(games[HIDDEN_TILE].name, sizeof games[HIDDEN_TILE].name, "Hidden");
+	if (hidden) {
+		const uint32_t *const list = apps ? hidden_apps : hidden_games;
+		const uint32_t count = apps ? hidden_apps_count : hidden_games_count;
+		for (uint32_t i = 0; i < count; i++)
+			lib_list[lib_count++] = list[i];
+		return;
+	}
+	if (apps) {
+		for (uint32_t i = 0; i < all_apps_count; i++)
+			lib_list[lib_count++] = all_apps[i];
+	} else {
+		for (uint32_t i = 0; i < all_count; i++)
+			lib_list[lib_count++] = all_list[i];
+		lib_list[lib_count++] = MINIGAMES_TILE;
+	}
+	if (apps ? hidden_apps_count : hidden_games_count)
+		lib_list[lib_count++] = HIDDEN_TILE;
+}
 
 static void lib_tile_rect(uint32_t index, float first_row, int32_t *x, int32_t *y)
 {
@@ -9375,6 +9952,210 @@ static void meter_start(void)
 // Where the frame loop is, for the heartbeat: 1 waiting for a free buffer, 2 drawing, 3 handing the frame over, 4 done.
 static volatile unsigned guide_stage, guide_frames;
 
+// ---- the log kept for a freeze: to find, after the console froze, about when it did and what was going on
+//
+// Every ten seconds a line goes to game:\logs\alive.log and is put on the disk at once: the clock, how long since the last
+// line, the frames drawn, the memory, the controllers and the downloads. The last line of a frozen run says when it stopped
+// and in what state. Each minute the end of the dashboard's own log is copied to game:\logs\session.log as well. The runs'
+// logs are kept, three back (alive.1.log to alive.3.log, session.1.log to session.3.log): a freeze is read after a restart or
+// two, and a run too short to say anything (the first start after the console's boot ends in a restart) isn't kept.
+
+enum { ALIVE_SECONDS = 10, ALIVE_BEATS_PER_COPY = 6, ALIVE_COPY_BYTES = 128 * 1024, ALIVE_LOG_MOST = 512 * 1024, ALIVE_KEEP_MIN = 1500 };
+
+// name.log becomes name.1.log, that name.2.log, that name.3.log (which goes). A name.log under min bytes is only removed.
+static void alive_shift(const char *stem, off_t min)
+{
+	char from[96], to[96];
+	snprintf(from, sizeof from, "%s.log", stem);
+	struct stat info;
+	if (stat(from, &info) != 0)
+		return;
+	if (info.st_size < min) {
+		(void)unlink(from);
+		return;
+	}
+	for (int n = 2; n >= 0; n--) {
+		if (n == 0)
+			snprintf(from, sizeof from, "%s.log", stem);
+		else
+			snprintf(from, sizeof from, "%s.%d.log", stem, n);
+		snprintf(to, sizeof to, "%s.%d.log", stem, n + 1);
+		(void)rename(from, to);
+	}
+}
+
+// One line to the end of a file, and on to the disk before this returns.
+static void alive_put(const char *path, const char *line, size_t length)
+{
+	const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+	if (fd < 0)
+		return;
+	(void)write(fd, line, length);
+	(void)fsync(fd);
+	close(fd);
+}
+
+// The end of the dashboard's own log, which its next start begins again, copied where the next start keeps it.
+static void alive_copy_log(char *buffer)
+{
+	const char *const from = xsdk_log_path();
+	if (!from)
+		return;
+	const int in = open(from, O_RDONLY);
+	if (in < 0)
+		return;
+	struct stat info;
+	ssize_t got = -1;
+	if (fstat(in, &info) == 0) {
+		const off_t start = info.st_size > ALIVE_COPY_BYTES ? info.st_size - ALIVE_COPY_BYTES : 0;
+		if (lseek(in, start, SEEK_SET) == start)
+			got = read(in, buffer, ALIVE_COPY_BYTES);
+	}
+	close(in);
+	if (got <= 0)
+		return;
+	const int out = open("game:/logs/session.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (out < 0)
+		return;
+	(void)write(out, buffer, (size_t)got);
+	(void)fsync(out);
+	close(out);
+}
+
+// How many controllers the Bluetooth plugin says are connected (read from its memory, as the pad reads are); -1 if it isn't there.
+static int alive_pads(void)
+{
+	if (!bt_enabled || bt_pads_address < 0x91440000u || bt_pads_address >= 0x91580000u || (bt_pads_address & 3))
+		return -1;
+	const BtShared *const shared = (const BtShared *)(uintptr_t)bt_pads_address;
+	if (shared->magic != 0x50414431u)
+		return -1;
+	int count = 0;
+	for (int i = 0; i < 4; i++)
+		count += shared->connected[i] != 0;
+	return count;
+}
+
+static void *alive_thread(void *argument)
+{
+	(void)argument;
+	(void)xsdk_thread_move(PLACE_ASSETS);
+	logs_folder();
+	alive_shift("game:/logs/alive", ALIVE_KEEP_MIN);
+	alive_shift("game:/logs/session", 0);
+	char *const buffer = malloc(ALIVE_COPY_BYTES);
+	unsigned long long last_ms = 0;
+	unsigned last_frames = 0, beat = 0;
+	for (;;) {
+		sleep(ALIVE_SECONDS);
+		if (!logging_on())
+			continue;
+		struct timespec now_mono;
+		(void)clock_gettime(CLOCK_MONOTONIC, &now_mono);
+		const unsigned long long now_ms = (unsigned long long)now_mono.tv_sec * 1000ULL + (unsigned long long)now_mono.tv_nsec / 1000000ULL;
+		const unsigned gap = last_ms ? (unsigned)(now_ms - last_ms) : 0;
+		last_ms = now_ms;
+		const unsigned frames = guide_frames, step = guide_stage;
+		const unsigned drawn = frames - last_frames;
+		last_frames = frames;
+		MM_QUERY_STATISTICS_RESULT memory = { .size = sizeof memory };
+		const bool known = NT_SUCCESS(MmQueryStatistics(&memory));
+		const struct mallinfo heap = mallinfo();
+		// What the downloads are doing (read as the drawing thread leaves it: a moment out at most).
+		unsigned down = 0, up = 0, peers = 0, checking = 0;
+		const int downloads = tr_count;
+		for (int i = 0; i < downloads; i++) {
+			down += tr_list[i].down_rate;
+			up += tr_list[i].up_rate;
+			peers += (unsigned)tr_list[i].peers;
+			checking += tr_list[i].state == TORRENT_CHECKING;
+		}
+		const time_t now = time(NULL);
+		struct tm clock;
+		char at[16] = "?";
+		if (localtime_r(&now, &clock))
+			(void)strftime(at, sizeof at, "%H:%M:%S", &clock);
+		char line[420];
+		const int length = snprintf(line, sizeof line,
+			"[%llu.%03u] %s gap %u ms; frames %u (+%u, step %u), screen %d, video %d; MB free: title %u, system %u; "
+			"MB used: title heap %u, kernel %u, system cache %u; malloc %u KB; pads %d; downloads %d, down %u up %u KB/s, "
+			"peers %u, checking %u; install %d\n",
+			now_ms / 1000ULL, (unsigned)(now_ms % 1000ULL), at, gap, frames, drawn, step, (int)app_screen, (int)vid_on,
+			known ? (unsigned)(memory.title.available_pages / 256) : 0u, known ? (unsigned)(memory.system.available_pages / 256) : 0u,
+			known ? (unsigned)(memory.title.heap_pages / 256) : 0u, known ? (unsigned)(memory.kernel_pages / 256) : 0u,
+			known ? (unsigned)(memory.system.cache_pages / 256) : 0u, (unsigned)(heap.uordblks / 1024), alive_pads(), downloads,
+			down / 1024, up / 1024, peers, checking, (int)install_busy());
+		if (length > 0) {
+			alive_put("game:/logs/alive.log", line, (size_t)(length < (int)sizeof line ? length : (int)sizeof line - 1));
+			struct stat info;
+			// Past 512 KB it becomes alive.1.log (the older ones move on) and a new one starts.
+			if (stat("game:/logs/alive.log", &info) == 0 && info.st_size > ALIVE_LOG_MOST)
+				alive_shift("game:/logs/alive", 0);
+		}
+		if (++beat % ALIVE_BEATS_PER_COPY == 0) {
+			boot_log("alive: clock %s; frames %u (step %u), screen %d, video %d; free MB title %u, system %u; downloads %d, %u KB/s, "
+				"peers %u", at, frames, step, (int)app_screen, (int)vid_on,
+				known ? (unsigned)(memory.title.available_pages / 256) : 0u,
+				known ? (unsigned)(memory.system.available_pages / 256) : 0u, downloads, down / 1024, peers);
+			if (buffer)
+				alive_copy_log(buffer);
+		}
+	}
+	return NULL;
+}
+
+// A test: game:/dump_xam.txt makes the start copy XAM's code (the module the launching is done by) to game:/xamdump/xam.bin, with
+// where it lies in xam.txt, to be read on a PC to see how the stock dashboard's way of starting a game differs from ours. The
+// switch goes first, so a start that hangs on it isn't repeated. It reads only what the module's own entry says it holds.
+static void *xam_dump_thread(void *unused)
+{
+	(void)unused;
+	(void)unlink("game:/dump_xam.txt");
+	(void)mkdir("game:/xamdump", 0777);
+	HANDLE module = 0;
+	if (XexGetModuleHandle("xam.xex", &module) != 0 || !module) {
+		xsdk_log_write("dump: xam.xex has no handle");
+		return NULL;
+	}
+	const LDR_DATA_TABLE_ENTRY *const entry = (const LDR_DATA_TABLE_ENTRY *)(uintptr_t)module;
+	const uint32_t base = entry->image_base, size = entry->image_size;
+	FILE *const text = fopen("game:/xamdump/xam.txt", "w");
+	if (text) {
+		fprintf(text, "dll_base %08X image_base %08X image_size %08X full_image_size %08X entry %08X\n", (unsigned)entry->dll_base,
+			(unsigned)base, (unsigned)size, (unsigned)entry->full_image_size, (unsigned)entry->entry_point);
+		static const uint32_t ordinals[] = { 0x1A4, 0x263, 0x1A5, 0x1A6, 0x1A3 };
+		for (size_t i = 0; i < sizeof ordinals / sizeof ordinals[0]; i++) {
+			void *address = NULL;
+			const NTSTATUS status = XexGetProcedureAddress(module, ordinals[i], &address);
+			fprintf(text, "ordinal %X: status %08X address %p\n", (unsigned)ordinals[i], (unsigned)status, address);
+		}
+		fclose(text);
+	}
+	xsdk_log_write("dump: xam.xex at %08X, %u bytes", (unsigned)base, (unsigned)size);
+	if (!base || !size || size > 32u * 1024 * 1024)
+		return NULL;
+	FILE *const out = fopen("game:/xamdump/xam.bin", "wb");
+	if (!out)
+		return NULL;
+	for (uint32_t at = 0; at < size; at += 0x1000) {
+		const uint32_t take = size - at < 0x1000 ? size - at : 0x1000;
+		fwrite((const void *)(uintptr_t)(base + at), 1, take, out);
+	}
+	fclose(out);
+	xsdk_log_write("dump: xam.xex written");
+	return NULL;
+}
+
+static void alive_start(void)
+{
+	pthread_t thread;
+	struct stat dump_switch;
+	if (stat("game:/dump_xam.txt", &dump_switch) == 0 && pthread_create(&thread, NULL, xam_dump_thread, NULL) == 0)
+		(void)pthread_detach(thread);
+	if (pthread_create(&thread, NULL, alive_thread, NULL) == 0)
+		(void)pthread_detach(thread);
+}
+
 static void run(void)
 {
 	uint32_t tab = TAB_GAMES;
@@ -9394,6 +10175,9 @@ static void run(void)
 	bool library = false;
 		// Whether the library is the apps' (the All apps folder) and not the games'.
 		bool library_apps = false;
+		// Whether it is the folder of the games or apps hidden from the grid, and where the library was when it was opened.
+		bool library_hidden = false;
+		uint32_t lib_saved_sel = 0, lib_saved_first = 0;
 	uint32_t lib_sel = 0, lib_first = 0;
 	// Where the rows of the library are while they scroll to lib_first, in rows.
 	float lib_scroll = 0.0f;
@@ -9523,15 +10307,15 @@ static void run(void)
 			lists_changed = false;
 			build_lists();
 			if (library) {
-				lib_count = 0;
-				if (library_apps) {
-					for (uint32_t i = 0; i < all_apps_count; i++)
-						lib_list[lib_count++] = all_apps[i];
-				} else {
-					for (uint32_t i = 0; i < all_count; i++)
-						lib_list[lib_count++] = all_list[i];
-					lib_list[lib_count++] = MINIGAMES_TILE;
+				// The last hidden one shown again leaves the hidden folder empty: back to the library.
+				if (library_hidden && !(library_apps ? hidden_apps_count : hidden_games_count)) {
+					lib_snapshot(lib_sel, lib_scroll, -1);
+					library_hidden = false;
+					lib_sel = lib_saved_sel;
+					lib_first = lib_saved_first;
+					lib_scroll = (float)lib_first;
 				}
+				library_fill(library_apps, library_hidden);
 				if (lib_sel >= lib_count)
 					lib_sel = lib_count ? lib_count - 1 : 0;
 				if (lib_first > lib_sel / LIB_COLS)
@@ -9787,8 +10571,22 @@ settings_sub_step();
 		if (details && flyout < 0) {
 			if (upick_up) {
 				// The XboxUnity panel over the details takes the pad.
-				if (upick_input(fire_left, fire_right, fire_up, fire_down, a_pressed, b_edge))
+				if (upick_input(fire_left, fire_right, fire_up, fire_down, a_pressed, b_edge)) {
 					refresh_detail_flags(detail_game);
+					if (upick_choice == UPICK_MANUAL) {
+						// A picture from any drive: the list of drives first.
+						art_game = (int)detail_game;
+						art_kind = 1;
+						browser_enter("");
+						flyout = 10;
+						fly_sel = 0;
+						popup_slide = POPUP_SLIDE;
+					} else if (upick_choice == UPICK_LIVE) {
+						use_live_cover((int)detail_game);
+						refresh_detail_flags(detail_game);
+					}
+					upick_choice = UPICK_NONE;
+				}
 			} else if ((y_now && !y_was) || (b_now && !b_was)) {
 				details = false;
 				sfx_play(SFX_BACK);
@@ -9802,39 +10600,31 @@ settings_sub_step();
 					sfx_play(SFX_LIST);
 				}
 				if (a_pressed) {
-					if (detail_sel == DETAIL_UNITY) {
-						// (0, for a title XboxUnity can't be asked about, shows that it has none.)
+					const int action = detail_sel;
+					if (action == DETAIL_COVER) {
+						// (0, for a title XboxUnity can't be asked about, leaves only the first two choices.)
 						if (upick_open(unity_wanted(&games[detail_game]) ? games[detail_game].title_id : 0))
 							sfx_play(SFX_OPEN);
-					} else if (detail_sel == DETAIL_LIVE) {
-						use_live_cover((int)detail_game);
-						refresh_detail_flags(detail_game);
-						sfx_play(SFX_SELECT);
-					} else if (detail_sel == DETAIL_DELETE) {
+					} else if (action == DETAIL_DELETE) {
 						// Asks first: a menu over the details, on "Keep it".
 						flyout = 15;
-					fly_sel = 1;
+						fly_sel = 1;
 						sfx_play(SFX_SELECT);
-					} else if (detail_sel == DETAIL_MOVE) {
+					} else if (action == DETAIL_MOVE) {
 						keys_toggle(&moved_set, detail_game);
 						lists_changed = true;
 						sfx_play(SFX_SELECT);
-					} else if (detail_sel == DETAIL_HIDE) {
+					} else if (action == DETAIL_UPDATE) {
+						tu_press(detail_game);
+						sfx_play(SFX_SELECT);
+					} else if (action == DETAIL_HIDE) {
 						keys_toggle(&hidden_set, detail_game);
 						lists_changed = true;
 						sfx_play(SFX_SELECT);
-					} else if (detail_sel == DETAIL_DOWNLOAD) {
-						// The art fetched again, even if it's there.
-						force_art_begin(detail_game);
-						sfx_play(SFX_SELECT);
-					} else if (detail_sel == DETAIL_DEFAULT) {
-						reset_custom_art((int)detail_game);
-						refresh_detail_flags(detail_game);
-						sfx_play(SFX_SELECT);
 					} else {
-						// A picture from any drive: the list of drives first.
+						// Launch art: a picture from any drive, or Xbox Live's; the list of drives first.
 						art_game = (int)detail_game;
-						art_kind = detail_sel == DETAIL_PICTURE ? 1 : 0;
+						art_kind = 0;
 						browser_enter("");
 						flyout = 10;
 						fly_sel = 0;
@@ -9847,7 +10637,7 @@ settings_sub_step();
 		} else if (details) {
 			// A picture menu is open over the details; it takes the pad.
 		} else if (y_now && !y_was && !in_app && !pressing && launch_fade < 0 && flyout < 0 && (library ? lib_count > 0 : shown_count > 0) &&
-			!(library && (lib_list[lib_sel] == MINIGAMES_TILE || lib_list[lib_sel] == INSTALLER_TILE || lib_list[lib_sel] == FILES_TILE ||
+			!(library && (lib_list[lib_sel] == MINIGAMES_TILE || lib_list[lib_sel] == HIDDEN_TILE || lib_list[lib_sel] == INSTALLER_TILE || lib_list[lib_sel] == FILES_TILE ||
 				lib_list[lib_sel] == TORRENT_TILE || lib_list[lib_sel] == MEDIA_TILE)) &&
 			!(!library && tab == TAB_APPS && (app_list[selected[tab]] == FILES_TILE || app_list[selected[tab]] == TORRENT_TILE || app_list[selected[tab]] == MEDIA_TILE)) &&
 			!(!library && tab == TAB_GAMES && game_list[selected[tab]] == ALL_TILE) &&
@@ -9859,6 +10649,7 @@ settings_sub_step();
 			detail_game = library ? lib_list[lib_sel] : tab == TAB_GAMES ? game_list[selected[tab]] : app_list[selected[tab]];
 			refresh_detail_flags(detail_game);
 			size_begin(detail_game);
+			tu_check(detail_game);
 			sfx_play(SFX_OPEN);
 		}
 		// Y on one of the dashboard's own tiles: whether it stays on the apps page.
@@ -9974,6 +10765,9 @@ settings_sub_step();
 					pad_leave_row = fly_sel;
 					pad_sub = false;
 					fly_sel = pad_leave_sel;
+				} else if (flyout == SPEAKER_PAGE) {
+					fly_sel = 2;
+					flyout = 0;
 				} else if (flyout == LIGHT_COLOUR_PAGE || flyout == LIGHT_LEVEL_PAGE) {
 					fly_sel = flyout == LIGHT_LEVEL_PAGE ? 1u : 0u;
 					flyout = 0;
@@ -9995,10 +10789,10 @@ fly_sel = 2;
 	fly_sel = 1;
 } else if (flyout == 23) {
 	flyout = 5;
-	fly_sel = 3;
+	fly_sel = 5;
 } else if (flyout == 19) {
 	flyout = 5;
-	fly_sel = 2;
+	fly_sel = 4;
 					} else if (flyout == 18) {
 	flyout = 1;
 	fly_sel = 2;
@@ -10053,9 +10847,9 @@ fly_sel = 2;
 					else
 						guard_keep();
 					sfx_play(SFX_SELECT);
-				} else if (a_pressed && ((flyout == 5 && fly_sel <= 3) || (flyout == 4 && fly_sel == 0)) &&
+				} else if (a_pressed && ((flyout == 5 && (fly_sel <= 1 || fly_sel >= 4)) || (flyout == 4 && fly_sel == 0)) &&
 					guard_blocks(flyout == 4 || fly_sel == 0 ? GUARD_RESTART : fly_sel == 1 ? GUARD_STOCK :
-						fly_sel == 2 ? GUARD_REBOOT : GUARD_POWEROFF)) {
+						fly_sel == 4 ? GUARD_REBOOT : GUARD_POWEROFF)) {
 					// Asked about first.
 				} else if (a_pressed && flyout == 15 && fly_sel == 0 && guard_blocks(GUARD_DELETE)) {
 					// The same.
@@ -10115,11 +10909,8 @@ fly_sel = 2;
 flyout = 1;
 fly_sel = 0;
 					} else if (a_pressed && flyout == 0 && pad_sub && fly_sel == 2) {
-						ds_speaker = !ds_speaker;
-						if (ds_speaker)
-							bt_touch("game:/bluetooth_speaker.txt");
-						else
-							(void)unlink("game:/bluetooth_speaker.txt");
+						flyout = SPEAKER_PAGE;
+						fly_sel = ds_speaker == 2 ? 0u : ds_speaker == 1 ? 1u : 2u;
 						sfx_play(SFX_SELECT);
 					} else if (a_pressed && flyout == 0 && !pad_sub && fly_sel == 3) {
 						// The controller test.
@@ -10127,7 +10918,7 @@ fly_sel = 0;
 						ctest_hold = 0.0f;
 						ctest_b_since_ms = 0;
 						sfx_play(SFX_OPEN);
-					} else if (a_pressed && flyout == 5 && fly_sel == 3) {
+					} else if (a_pressed && flyout == 5 && fly_sel == 5) {
 	// Asks first: a menu over the page, on Cancel.
 	flyout = 23;
 	fly_sel = 1;
@@ -10139,8 +10930,8 @@ fly_sel = 0;
 		sfx_play(SFX_BACK);
 	}
 	flyout = 5;
-	fly_sel = 3;
-} else if (a_pressed && flyout == 5 && fly_sel == 2) {
+	fly_sel = 5;
+} else if (a_pressed && flyout == 5 && fly_sel == 4) {
 						// Asks first: a menu over the page, on Cancel.
 						flyout = 19;
 						fly_sel = 1;
@@ -10149,10 +10940,10 @@ fly_sel = 0;
 						if (fly_sel == 0) {
 shutdown_begin(1);
 flyout = 5;
-fly_sel = 2;
+fly_sel = 4;
 } else {
 							flyout = 5;
-							fly_sel = 2;
+							fly_sel = 4;
 							sfx_play(SFX_BACK);
 						}
 					} else if (a_pressed && flyout == 1 && bt_sub && fly_sel == 1) {
@@ -10300,9 +11091,10 @@ fly_sel = 1;
 							popup_slide = POPUP_SLIDE;
 							sfx_play(SFX_SELECT);
 						} else {
-							if (entry.kind == BR_RESET) {
-								reset_custom_art(art_game);
-								snprintf(art_note, sizeof art_note, "Default art");
+							if (entry.kind == BR_LIVE) {
+								// Xbox Live's launch art, fetched in place of the one there.
+								force_art_begin((uint32_t)art_game, true);
+								snprintf(art_note, sizeof art_note, "Downloading");
 							} else {
 								const char *const problem = apply_custom_art(art_game, full, art_kind);
 								snprintf(art_note, sizeof art_note, "%s", problem ? problem : "Saved");
@@ -10326,7 +11118,16 @@ fly_sel = 1;
 			fire_left = fire_right = fire_up = fire_down = a_pressed = false;
 		// So does the library of all games.
 		if (library && !in_app && !pressing && launch_fade < 0 && !details && !details_were_open && !flyout_was_open) {
-			if (b_edge) {
+			if (b_edge && library_hidden) {
+				// Out of the hidden folder, to the Hidden tile it was opened from.
+				lib_snapshot(lib_sel, lib_scroll, -1);
+				library_hidden = false;
+				library_fill(library_apps, false);
+				lib_sel = lib_saved_sel < lib_count ? lib_saved_sel : lib_count ? lib_count - 1 : 0;
+				lib_first = lib_saved_first;
+				lib_scroll = (float)lib_first;
+				sfx_play(SFX_BACK);
+			} else if (b_edge) {
 				library = false;
 				sfx_play(SFX_BACK);
 			} else {
@@ -10350,7 +11151,17 @@ fly_sel = 1;
 					lib_first = row - LIB_VISIBLE + 1;
 				if (lib_sel != before)
 					sfx_play(SFX_MOVE);
-				if (a_pressed && lib_list[lib_sel] == MINIGAMES_TILE) {
+				if (a_pressed && lib_list[lib_sel] == HIDDEN_TILE) {
+					lib_saved_sel = lib_sel;
+					lib_saved_first = lib_first;
+					lib_snapshot(lib_sel, lib_scroll, 1);
+					library_hidden = true;
+					library_fill(library_apps, true);
+					lib_sel = 0;
+					lib_first = 0;
+					lib_scroll = 0.0f;
+					sfx_play(SFX_OPEN);
+				} else if (a_pressed && lib_list[lib_sel] == MINIGAMES_TILE) {
 					// The games' menu, in a window of its own over the library.
 					play_ui = PLAY_MENU;
 					play_shown = PLAY_MENU;
@@ -10403,12 +11214,11 @@ fly_sel = 1;
 				*sel = (uint32_t)target;
 			if (a_pressed && game_list[*sel] == ALL_TILE) {
 				// The All games tile opens the library.
-				lib_count = 0;
-				for (uint32_t i = 0; i < all_count; i++)
-					lib_list[lib_count++] = all_list[i];
-				lib_list[lib_count++] = MINIGAMES_TILE;
 				library = true;
 				library_apps = false;
+				library_hidden = false;
+				lib_swap = 1.0f;
+				library_fill(false, false);
 				lib_sel = 0;
 				lib_first = 0;
 				lib_scroll = 0.0f;
@@ -10438,11 +11248,11 @@ fly_sel = 1;
 				*sel = (uint32_t)target;
 			if (a_pressed && app_list[*sel] == ALL_APPS_TILE) {
 				// The All apps tile opens the folder of every app.
-				lib_count = 0;
-				for (uint32_t i = 0; i < all_apps_count; i++)
-					lib_list[lib_count++] = all_apps[i];
 				library = true;
 				library_apps = true;
+				library_hidden = false;
+				lib_swap = 1.0f;
+				library_fill(true, false);
 				lib_sel = 0;
 				lib_first = 0;
 				lib_scroll = 0.0f;
@@ -10577,8 +11387,7 @@ fly_sel = 1;
 		const int app_tile = app_list_count && !(library && library_apps) ? (int)app_list[selected[TAB_APPS]] : -1;
 		const int settings_row = (int)selected[TAB_SETTINGS];
 		if (first_frame) {
-			for (uint32_t k = 0; k <= game_count + 7; k++) {
-				const uint32_t i = k == game_count ? (uint32_t)ALL_TILE : k == game_count + 1 ? (uint32_t)INSTALLER_TILE : k == game_count + 2 ? (uint32_t)INSTALLER2_TILE : k == game_count + 3 ? (uint32_t)MINIGAMES_TILE : k == game_count + 4 ? (uint32_t)ALL_APPS_TILE : k == game_count + 5 ? (uint32_t)FILES_TILE : k == game_count + 6 ? (uint32_t)TORRENT_TILE : k == game_count + 7 ? (uint32_t)MEDIA_TILE : k;
+			for (uint32_t i = 0; i < MAX_GAMES; i++) {
 				const float v = (int)i == game_tile || (int)i == app_tile ? 1.0f : 0.0f;
 				tile_tween[i] = (Tween){ v, v, v, 1.0f };
 			}
@@ -10588,8 +11397,7 @@ fly_sel = 1;
 			}
 			first_frame = false;
 		}
-		for (uint32_t k = 0; k <= game_count + 7; k++) {
-			const uint32_t i = k == game_count ? (uint32_t)ALL_TILE : k == game_count + 1 ? (uint32_t)INSTALLER_TILE : k == game_count + 2 ? (uint32_t)INSTALLER2_TILE : k == game_count + 3 ? (uint32_t)MINIGAMES_TILE : k == game_count + 4 ? (uint32_t)ALL_APPS_TILE : k == game_count + 5 ? (uint32_t)FILES_TILE : k == game_count + 6 ? (uint32_t)TORRENT_TILE : k == game_count + 7 ? (uint32_t)MEDIA_TILE : k;
+		for (uint32_t i = 0; i < MAX_GAMES; i++) {
 			tween_aim(&tile_tween[i], (int)i == game_tile || (int)i == app_tile ? 1.0f : 0.0f);
 			tween_step(&tile_tween[i]);
 		}
@@ -10611,7 +11419,7 @@ fly_sel = 1;
 		ui_pad_connected = pad_connected;
 		ui_confirming = confirming;
 		if (flyout >= 0)
-			settings_page = (flyout == 0 && pad_sub) || flyout == LIGHT_COLOUR_PAGE || flyout == LIGHT_LEVEL_PAGE ? PAD_PAGE : flyout == WARN_PAGE ? (guard_back == 4 || guard_back == 5 ? guard_back : 4) : flyout == BUTTONS_PAGE ? 0 : flyout == VOLUME_PAGE ? 2 : flyout == 21 ? 0 : flyout == 19 || flyout == 23 ? 5 : flyout == 17 || flyout == 18 || flyout == 20 || (flyout == 1 && bt_sub) ? 22 : flyout >= 9 ? 4 : flyout >= 6 ? 3 : flyout;
+			settings_page = (flyout == 0 && pad_sub) || flyout == LIGHT_COLOUR_PAGE || flyout == LIGHT_LEVEL_PAGE || flyout == SPEAKER_PAGE ? PAD_PAGE : flyout == WARN_PAGE ? (guard_back == 4 || guard_back == 5 ? guard_back : 4) : flyout == BUTTONS_PAGE ? 0 : flyout == VOLUME_PAGE ? 2 : flyout == 21 ? 0 : flyout == 19 || flyout == 23 ? 5 : flyout == 17 || flyout == 18 || flyout == 20 || (flyout == 1 && bt_sub) ? 22 : flyout >= 9 ? 4 : flyout >= 6 ? 3 : flyout;
 		// The settings' tab the page belongs to, and the pan from the tab that was left, 26 frames along the dashboard's tabs' curve.
 		if (flyout >= 0)
 			set_tab = settings_tab_for(flyout);
@@ -10643,6 +11451,7 @@ fly_sel = 1;
 		slide_step(&settings_slide, flyout >= 0 ? 1.0f : 0.0f);
 		settings_open_e = settings_slide.value;
 		slide_step(&lib_slide, library ? 1.0f : 0.0f);
+		lib_swap = lib_swap + 1.0f / 26.0f > 1.0f ? 1.0f : lib_swap + 1.0f / 26.0f;
 		apps_step();
 		const float lib_e = lib_slide.value;
 		xsdk_gpu_set_target(screen_w, screen_h);
@@ -10721,6 +11530,24 @@ draw_status();
 				}
 				g_alpha = lib_e * 1.3f > 1.0f ? 1.0f : lib_e * 1.3f;
 			g_dy = (int32_t)((1.0f - lib_e) * DROP) + app_dy;
+			if (lib_swap < 1.0f) {
+				// The list that was there leaves as the one that replaces it comes in.
+				const float se = bezier_ease(lib_swap, 0.1f, 0.9f, 0.2f, 1.0f);
+				const float base_alpha = g_alpha;
+				const int32_t base_dy = g_dy;
+				static uint32_t keep[MAX_GAMES];
+				memcpy(keep, lib_list, sizeof keep);
+				const uint32_t keep_count = lib_count;
+				memcpy(lib_list, lib_old, sizeof lib_list);
+				lib_count = lib_old_count;
+				g_alpha = base_alpha * (1.0f - (se * 1.5f > 1.0f ? 1.0f : se * 1.5f));
+				g_dy = base_dy - (int32_t)((float)lib_swap_dir * se * DROP);
+				draw_library(lib_old_sel, lib_old_scroll);
+				memcpy(lib_list, keep, sizeof lib_list);
+				lib_count = keep_count;
+				g_alpha = base_alpha * (se * 1.3f > 1.0f ? 1.0f : se * 1.3f);
+				g_dy = base_dy + (int32_t)((float)lib_swap_dir * (1.0f - se) * DROP);
+			}
 			draw_library(lib_sel, lib_scroll);
 			g_dy = 0;
 		} else if (pan_t < 1.0f && tab_from != tab) {
@@ -10750,7 +11577,7 @@ draw_status();
 			const uint32_t under = library ? (lib_count ? lib_list[lib_sel] : 0) : tab == TAB_GAMES ?
 				(game_list_count ? game_list[selected[tab]] : 0) : tab == TAB_APPS && app_list_count ? app_list[selected[tab]] : 0;
 			const bool no_options = (!library && tab == TAB_SETTINGS) || under == ALL_TILE || under == ALL_APPS_TILE ||
-				under == INSTALLER2_TILE || under == MINIGAMES_TILE;
+				under == INSTALLER2_TILE || under == MINIGAMES_TILE || under == HIDDEN_TILE;
 			draw_footer(pad_connected, app_e > 0.5f ? 4 :
 				flyout >= 0 && flyout < (int)SETTING_ROWS && !details ? 5 :
 				flyout >= 0 || details ? 2 : library ? (no_options ? 7 : 3) : no_options ? 6 : 0, message);
@@ -11068,6 +11895,13 @@ static void watch_guide(void)
 static bool restart_once_after_boot(void)
 {
 	static const char marker[] = "game:/bootrestart.txt";
+#ifdef DEV_BUILD
+	// The development copy never restarts itself: the console hung in that restart three times on 2026-12-15, while it ran
+	// with a plugin; it's started on request, after the stable one's own restart has been done.
+	after_a_dashboard = true;
+	(void)unlink(marker);
+	return false;
+#endif
 	if (file_exists(marker)) {
 		(void)unlink(marker);
 		after_a_dashboard = true;
@@ -11270,8 +12104,20 @@ int main(void)
 	bt_start();
 	boot_log("step: Bluetooth started");
 	// Starts that never got going: the third gives the console back to the stock dashboard.
+#ifdef DEV_BUILD
+	(void)set_dashboard_path(STABLE_XEX);
+#endif
 	const int failed_starts = read_startup_count();
 	if (failed_starts >= 2) {
+		// The stable copy beside this file is tried first; it has the same counting and gives up to the stock one itself.
+		if (file_exists("game:/Metrodash.xex")) {
+			xsdk_log_write("recovery: %d starts in a row never got going; starting Metrodash.xex",
+				failed_starts);
+			write_startup_count(0);
+			if (xsdk_launch(STABLE_XEX, NULL, 0) == 0)
+				return 0;
+			xsdk_log_write("recovery: the stable copy didn't start, errno %d", errno);
+		}
 		xsdk_log_write("recovery: %d starts in a row never got going; going back to the stock dashboard",
 			failed_starts);
 		(void)set_stock_dashboard();
@@ -11280,6 +12126,7 @@ int main(void)
 	}
 	write_startup_count(failed_starts + 1);
 	debuglink_start();
+	xamdump_start();
 	{
 		HANDLE debuglink = 0;
 		remote_on = XexGetModuleHandle("debuglink.xex", &debuglink) == 0;
@@ -11366,6 +12213,7 @@ int main(void)
 		// Unfinished downloads go on once the starting animation is over (run); the video screen needs the settings before.
 		tr_settings_load();
 		meter_start();
+		alive_start();
 		run();
 		apps_shutdown();
 	}	sfx_close();

@@ -162,6 +162,17 @@ int zip_list_isos(ZipFileRead read, void *context, uint64_t file_bytes, ZipEntry
 	IsoList list = { out, 0, max };
 	if (max <= 0)
 		return 0;
+	// A 7z or a RAR begins with its signature; anything else is taken for a zip.
+	uint8_t first[8];
+	if (file_bytes >= sizeof first && read_exact(read, context, 0, first, sizeof first)) {
+		static const uint8_t seven[6] = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C };
+		if (memcmp(first, seven, sizeof seven) == 0)
+			return sz_list_isos(read, context, file_bytes, out, max);
+		// RAR 4 has "Rar!" 1A 07 00, RAR 5 has it with 1A 07 01 00.
+		static const uint8_t rar[7] = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+		if (memcmp(first, rar, sizeof rar) == 0 || (memcmp(first, rar, 6) == 0 && first[6] == 0x01 && first[7] == 0x00))
+			return rar_list_isos(read, context, file_bytes, out, max);
+	}
 	return zip_walk(read, context, file_bytes, take_iso, &list) < 0 ? -1 : list.count;
 }
 
@@ -184,7 +195,7 @@ bool zip_pipe_open(ZipPipe *pipe, ZipFileRead read, void *context, const ZipEntr
 }
 
 // A buffer to fill, once one is free; NULL if the reader has had enough.
-static uint8_t *free_buffer(ZipPipe *pipe)
+uint8_t *zip_pipe_free_buffer(ZipPipe *pipe)
 {
 	pthread_mutex_lock(&pipe->lock);
 	while (!pipe->stop && pipe->filled - pipe->used >= ZIP_PIPE_BUFFERS)
@@ -194,7 +205,7 @@ static uint8_t *free_buffer(ZipPipe *pipe)
 	return buffer;
 }
 
-static void hand_over(ZipPipe *pipe, size_t length)
+void zip_pipe_hand_over(ZipPipe *pipe, size_t length)
 {
 	pthread_mutex_lock(&pipe->lock);
 	pipe->length[pipe->filled % ZIP_PIPE_BUFFERS] = length;
@@ -229,7 +240,7 @@ static const char *unpack(ZipPipe *pipe)
 	const char *problem = NULL;
 	uLong crc = crc32(0, NULL, 0);
 	while (left > 0 && !problem) {
-		uint8_t *const out = free_buffer(pipe);
+		uint8_t *const out = zip_pipe_free_buffer(pipe);
 		if (!out)
 			break;
 		const size_t want = left < PIPE_BUFFER_BYTES ? (size_t)left : PIPE_BUFFER_BYTES;
@@ -271,7 +282,7 @@ static const char *unpack(ZipPipe *pipe)
 			problem = "The zip is damaged (its checksum is wrong)";
 			break;
 		}
-		hand_over(pipe, want);
+		zip_pipe_hand_over(pipe, want);
 	}
 	if (deflated)
 		inflateEnd(&stream);
@@ -281,7 +292,8 @@ static const char *unpack(ZipPipe *pipe)
 
 void zip_pipe_produce(ZipPipe *pipe)
 {
-	const char *const problem = unpack(pipe);
+	const uint16_t method = pipe->entry.method;
+	const char *const problem = method == ZIP_METHOD_7Z ? sz_unpack(pipe) : method == ZIP_METHOD_RAR ? rar_unpack(pipe) : unpack(pipe);
 	pthread_mutex_lock(&pipe->lock);
 	if (problem)
 		snprintf(pipe->message, sizeof pipe->message, "%s", problem);

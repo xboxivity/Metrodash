@@ -67,7 +67,9 @@ enum { DO_COPY, DO_CUT, DO_PASTE, DO_NEW_TAB, DO_RENAME, DO_NEW_FOLDER, DO_INSTA
 	DO_CLOSE_TAB, DO_PAUSE, DO_RESUME, DO_REMOVE, DO_REMOVE_FILES, DO_SHOW_FOLDER, DO_EXTRACT, DO_CHOOSE_FILES, DO_SEARCH,
 	// In a download's files window: leave a file or folder out and delete what was downloaded of it, leave it out and keep that,
 	// or download it after all.
-	DO_FILES_DELETE, DO_FILES_DESELECT, DO_FILES_SELECT };
+	DO_FILES_DELETE, DO_FILES_DESELECT, DO_FILES_SELECT,
+	// Looks at the files of a download on the drive again.
+	DO_RECHECK };
 enum { POP_LINES = 7, POP_OPTIONS = 12 };
 typedef struct {
 	int kind, what, count, sel, line_count;
@@ -811,6 +813,8 @@ static void tfw_open(const TorrentInfo *t)
 	for (int i = 0; i < pick.node_count; i++)
 		pick.nodes[i].open = pick.nodes[i].file < 0 && pick.nodes[i].depth == 0;
 	pick.open = true;
+	// It opens on only the files being downloaded (Back shows them all); on all of them if none is, not on an empty list.
+	pick.only = memchr(pick.ticked, '1', (size_t)pick.count) != NULL;
 	anim.pick_e = 0.0f;
 	torrent_watch(t->hash);
 	pick_filter();
@@ -1878,7 +1882,7 @@ static const char *apps_option_name(int what)
 	static const char *const names[] = { "Copy", "Cut", "Paste", "Open in new tab", "Rename", "New folder", "Install game",
 		"Save torrents here", "Delete", "Properties", "Close tab", "Pause", "Resume", "Remove, keep the files",
 		"Remove and delete the files", "Show in the file explorer", "Extract here", "Choose files", "Search",
-		"Deselect and delete", "Deselect, keep the files", "Download it again" };
+		"Deselect and delete", "Deselect, keep the files", "Download it again", "Force recheck" };
 	return names[what];
 }
 
@@ -2035,6 +2039,8 @@ static void tr_menu(void)
 	pop.options[pop.count++] = stopped ? DO_RESUME : DO_PAUSE;
 	if (t->size)
 		pop.options[pop.count++] = DO_CHOOSE_FILES;
+	if (t->size && t->state != TORRENT_METADATA && t->state != TORRENT_CHOOSING && t->state != TORRENT_CHECKING)
+		pop.options[pop.count++] = DO_RECHECK;
 	pop.options[pop.count++] = DO_SHOW_FOLDER;
 	pop.options[pop.count++] = DO_REMOVE;
 	pop.options[pop.count++] = DO_REMOVE_FILES;
@@ -2058,6 +2064,8 @@ static void tr_do(int what)
 		torrent_command(tr_hash, TORRENT_PAUSE);
 	} else if (what == DO_RESUME) {
 		torrent_command(tr_hash, TORRENT_RESUME);
+	} else if (what == DO_RECHECK) {
+		torrent_command(tr_hash, TORRENT_RECHECK);
 	} else if (what == DO_REMOVE || what == DO_REMOVE_FILES) {
 		pop_open(POP_ASK, "Remove this download?");
 		pop.what = what == DO_REMOVE ? ASK_REMOVE : ASK_REMOVE_FILES;
@@ -3267,7 +3275,7 @@ static int apps_option_icon(int what)
 		{ DO_SAVE_HERE, ICON_SAVETO }, { DO_DELETE, ICON_TRASH }, { DO_PROPERTIES, ICON_INFO }, { DO_CLOSE_TAB, ICON_CLOSETAB },
 		{ DO_PAUSE, ICON_PAUSE }, { DO_RESUME, ICON_PLAY }, { DO_REMOVE, ICON_REMOVE }, { DO_REMOVE_FILES, ICON_TRASH },
 		{ DO_SHOW_FOLDER, ICON_FOLDER }, { DO_CHOOSE_FILES, ICON_CHECKLIST }, { DO_FILES_DELETE, ICON_TRASH },
-		{ DO_FILES_DESELECT, ICON_REMOVE }, { DO_FILES_SELECT, ICON_CHECK } };
+		{ DO_FILES_DESELECT, ICON_REMOVE }, { DO_FILES_SELECT, ICON_CHECK }, { DO_RECHECK, ICON_TICK } };
 	for (size_t i = 0; i < sizeof icons / sizeof icons[0]; i++)
 		if (icons[i].what == what)
 			return icons[i].icon;

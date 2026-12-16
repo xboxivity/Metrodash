@@ -22,6 +22,9 @@ enum {
 	LARGE_TEX_H = 288,
 	// How long the highlight rests on a cover before its large picture is fetched.
 	UPICK_REST_MS = 350,
+	// The first choices of the panel are not covers: a picture from the drives, and Xbox Live's cover.
+	UPICK_EXTRA = 2,
+	UPICK_MAX = UNITY_COVERS + UPICK_EXTRA,
 };
 enum { LIST_LOADING, LIST_READY, LIST_NONE, LIST_FAILED };
 enum { APPLY_NO, APPLY_ASKED, APPLY_DONE, APPLY_FAILED };
@@ -38,10 +41,10 @@ static struct {
 	// The first row in view.
 	int top;
 	int64_t selected_at;
-	UnityCover covers[UNITY_COVERS];
+	UnityCover covers[UPICK_MAX];
 	// RGB, THUMB_W by THUMB_H; NULL until it has come. failed: it won't.
-	uint8_t *thumbs[UNITY_COVERS];
-	bool thumb_failed[UNITY_COVERS], large_failed[UNITY_COVERS];
+	uint8_t *thumbs[UPICK_MAX];
+	bool thumb_failed[UPICK_MAX], large_failed[UPICK_MAX];
 	UnityArt *large;
 	int large_index;
 } upick;
@@ -53,7 +56,7 @@ static bool upick_textures_made;
 static unsigned upick_opening, upick_shown_opening[UPICK_TEXTURES], upick_large_opening;
 static int upick_shown[UPICK_TEXTURES], upick_large_shown;
 // The first row asked for and where the grid is on its way there; each tile's growth.
-static Tween upick_grow[UNITY_COVERS];
+static Tween upick_grow[UPICK_MAX];
 // How far this panel has taken the details' place, as a settings tab's page does another's.
 static Slide upick_slide = { 0.0f, 0.0f, 0.0f, 1.0f };
 static int upick_first;
@@ -104,6 +107,8 @@ static int upick_next_job(int role, unsigned listed, int *index)
 	const int sel = upick.selected;
 	*index = sel;
 	if (role == ROLE_LARGE) {
+		if (sel < UPICK_EXTRA)
+			return JOB_NONE;
 		if (upick.apply == APPLY_ASKED)
 			return JOB_APPLY;
 		// (Once one is saved the panel is about to close.)
@@ -112,11 +117,11 @@ static int upick_next_job(int role, unsigned listed, int *index)
 		return upick_now_ms() - upick.selected_at >= UPICK_REST_MS ? JOB_LARGE : JOB_REST;
 	}
 	// The highlighted one first, then the rest of the page.
-	if (!upick.thumbs[sel] && !upick.thumb_failed[sel])
+	if (sel >= UPICK_EXTRA && !upick.thumbs[sel] && !upick.thumb_failed[sel])
 		return JOB_THUMB;
 	const int first = upick.top * UPICK_COLS;
 	// (And the row below, ready for the next move.)
-	for (int i = first; i < first + UPICK_PAGE + UPICK_COLS && i < upick.count; i++)
+	for (int i = first < UPICK_EXTRA ? UPICK_EXTRA : first;i < first + UPICK_PAGE + UPICK_COLS && i < upick.count; i++)
 		if (!upick.thumbs[i] && !upick.thumb_failed[i]) {
 			*index = i;
 			return JOB_THUMB;
@@ -150,8 +155,8 @@ static void *upick_thread(void *argument)
 			(void)pthread_mutex_lock(&upick_lock);
 			if (generation == upick.generation) {
 				if (count > 0) {
-					memcpy(upick.covers, found, (size_t)count * sizeof *found);
-					upick.count = count;
+					memcpy(upick.covers + UPICK_EXTRA, found, (size_t)count * sizeof *found);
+					upick.count = UPICK_EXTRA + count;
 					upick.selected_at = upick_now_ms();
 				}
 				upick.list_state = count > 0 ? LIST_READY : count == 0 ? LIST_NONE : LIST_FAILED;
@@ -223,7 +228,7 @@ static void *upick_thread(void *argument)
 // Lets go of what the last opening brought; upick_lock is held.
 static void upick_forget(void)
 {
-	for (int i = 0; i < UNITY_COVERS; i++) {
+	for (int i = 0; i < UPICK_MAX; i++) {
 		free(upick.thumbs[i]);
 		upick.thumbs[i] = NULL;
 		upick.thumb_failed[i] = upick.large_failed[i] = false;
@@ -259,7 +264,10 @@ static bool upick_open(uint32_t title_id)
 	upick.open = true;
 	upick.title_id = title_id;
 	upick.list_state = LIST_LOADING;
-	upick.count = upick.selected = upick.top = 0;
+	upick.count = UPICK_EXTRA;
+	upick.selected = upick.top = 0;
+	upick.selected_at = upick_now_ms();
+	upick_choice = UPICK_NONE;
 	upick.apply = APPLY_NO;
 	upick_opening++;
 	upick_first = 0;
@@ -286,8 +294,9 @@ static bool upick_input(bool left, bool right, bool up, bool down, bool a, bool 
 {
 	(void)pthread_mutex_lock(&upick_lock);
 	const int apply = upick.apply;
+	bool chose = false;
 	if (apply == APPLY_NO || apply == APPLY_FAILED) {
-		if (upick.list_state == LIST_READY) {
+		{
 			int sel = upick.selected;
 			if (left && sel > 0)
 				sel--;
@@ -304,7 +313,12 @@ static bool upick_input(bool left, bool right, bool up, bool down, bool a, bool 
 				upick.apply = APPLY_NO;
 				sfx_play(SFX_MOVE);
 			}
-			if (a) {
+			if (a && sel < UPICK_EXTRA) {
+				// Not a cover: the details go on from here.
+				upick_choice = sel == 0 ? UPICK_MANUAL : UPICK_LIVE;
+				chose = true;
+				sfx_play(SFX_SELECT);
+			} else if (a) {
 				upick.apply = APPLY_ASKED;
 				sfx_play(SFX_SELECT);
 			}
@@ -314,7 +328,9 @@ static bool upick_input(bool left, bool right, bool up, bool down, bool a, bool 
 	(void)pthread_mutex_unlock(&upick_lock);
 	if (b)
 		sfx_play(SFX_BACK);
-	if (b || apply == APPLY_DONE) {
+	if (b || chose || apply == APPLY_DONE) {
+		if (b)
+			upick_choice = UPICK_NONE;
 		upick_close();
 		return true;
 	}
@@ -359,7 +375,19 @@ static void upick_tile(int i, int32_t x, int32_t y, float grow)
 	y -= pad_y;
 	const int32_t w = TILE_ART_W + 2 * pad, h = TILE_ART_H + 2 * pad_y;
 	rect(x, y, w, h, COLOR_BG);
-	if (upick.thumbs[i]) {
+	if (i < UPICK_EXTRA) {
+		// A choice that is not a cover: a tile in the accent like the dashboard's own, a symbol that grows with it, and words.
+		rect(x, y, w, h, mix_color(COLOR_BG | 0xFF000000u, COLOR_TEXT, 0.14f));
+		// All of it grows with the tile: the symbol, the words and the room between them.
+		const float k = (float)w / (float)TILE_ART_W;
+		const int32_t icon_px = (int32_t)(52.0f * k);
+		icon_draw(i == 0 ? ICON_FOLDER : ICON_IMAGE, x + (w - icon_px) / 2, y + h / 2 - (int32_t)(56.0f * k), icon_px, icon_px, COLOR_TEXT);
+		const char *const first = i == 0 ? "Choose from" : "Xbox Live", *const second = i == 0 ? "files" : "cover";
+		txt_scaled(x + w / 2 - font_width_scaled(FONT_SMALL, k, first) / 2, y + h / 2 + (int32_t)(28.0f * k), FONT_SMALL, k,
+			COLOR_TEXT, first);
+		txt_scaled(x + w / 2 - font_width_scaled(FONT_SMALL, k, second) / 2, y + h / 2 + (int32_t)(52.0f * k), FONT_SMALL, k,
+			COLOR_TEXT, second);
+	} else if (upick.thumbs[i]) {
 		const int slot = i % UPICK_TEXTURES;
 		if (upick_shown_opening[slot] != upick_opening || upick_shown[slot] != i) {
 			upick_put(&upick_textures[slot], upick.thumbs[i], THUMB_W, THUMB_H, THUMB_TEX_W, THUMB_TEX_H, buffer);
@@ -423,23 +451,18 @@ static void upick_draw(const char *name)
 
 	(void)pthread_mutex_lock(&upick_lock);
 	const int state = upick.list_state, count = upick.count, sel = upick.selected, apply = upick.apply;
-	const bool ready = state == LIST_READY && count > 0;
 
-	// The title bar as a flyout's, with where the highlight is beside the name.
+	// The title bar as a flyout's, with where the highlight is beside the name, and how XboxUnity is getting on.
 	char fitted[NAME_BYTES + 8], line[96], place[96];
-	place[0] = 0;
-	if (ready)
-		snprintf(place, sizeof place, "%d of %d", sel + 1, count);
+	snprintf(place, sizeof place, "%d of %d%s", sel + 1, count, state == LIST_LOADING ? "  -  Loading XboxUnity" :
+		state == LIST_NONE ? "  -  XboxUnity has none for this game" : state == LIST_FAILED ? "  -  Couldn't reach XboxUnity" : "");
 	const int32_t place_w = font_width_scaled(FONT_SMALL, 0.93f, place);
 	fit_px(FONT_MEDIUM, name, (int32_t)((float)(PW - 22 - 18 - 22 - place_w) / FLYOUT_TEXT), fitted, sizeof fitted);
 	draw_flyout_title(fitted, px, py, PW);
 	txt_scaled(px + 22 + font_width_scaled(FONT_MEDIUM, FLYOUT_TEXT, fitted) + 18, py + 33, FONT_SMALL, 0.93f, 0xFFA8B0B0,
 		place);
 
-	if (!ready) {
-		upick_label(px + LEFT_W / 2, body + body_h / 2, theme.row_text, state == LIST_LOADING ? "Loading" :
-			state == LIST_NONE ? "XboxUnity has no covers for this game." : "Couldn't reach XboxUnity.", state == LIST_LOADING, true);
-	} else {
+	{
 		// The rows glide to keep the highlight in view, as the library's do.
 		const int row = sel / UPICK_COLS;
 		if (row < upick_first)
@@ -475,6 +498,12 @@ static void upick_draw(const char *name)
 		}
 		// The highlighted one at the right: the large picture once it is here.
 		const int32_t lx = px + LEFT_W + (DESC_W - COVER_ART_W) / 2, ly = body + 18;
+		if (sel < UPICK_EXTRA) {
+			// What the choice does, in place of a cover.
+			upick_label(lx, ly + 30, 0xFFFFFFFF, sel == 0 ? "Choose from files" : "Xbox Live cover", false, false);
+			upick_label(lx, ly + 62, 0xFFD0D6D6, sel == 0 ? "Choose a picture from" : "Use the cover Xbox Live", false, false);
+			upick_label(lx, ly + 86, 0xFFD0D6D6, sel == 0 ? "a drive or USB stick." : "has for this game.", false, false);
+		} else {
 		rect(lx - 2, ly - 2, COVER_ART_W + 4, COVER_ART_H + 4, accent_color);
 		rect(lx, ly, COVER_ART_W, COVER_ART_H, COLOR_BG);
 		if (upick.large && upick.large_index == sel) {
@@ -502,6 +531,7 @@ static void upick_draw(const char *name)
 		snprintf(line, sizeof line, "Uploaded %s", c->date);
 		fit_px(FONT_SMALL, line, px + PW - 10 - lx, fitted, sizeof fitted);
 		upick_label(lx, ly + COVER_ART_H + 52, 0xFFD0D6D6, fitted, false, false);
+		}
 		if (apply == APPLY_FAILED)
 			upick_label(lx, py + PH - 16, 0xFFFFFFFF, "Couldn't save it", false, false);
 		else if (apply == APPLY_ASKED)
@@ -513,6 +543,6 @@ static void upick_draw(const char *name)
 	// The buttons, once more than half in (upick_step).
 	if (upick_hinting) {
 		static const Hint hints[] = { { ICON_A, false, "Use" }, { ICON_B, false, "Back" } };
-		hints_show_under(ready ? hints : hints + 1, ready ? 2 : 1, px, py + PH);
+		hints_show_under(hints, 2, px, py + PH);
 	}
 }

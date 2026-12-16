@@ -343,8 +343,12 @@ typedef struct {
 	int address_count;
 	Piece active[ACTIVE_PIECES];
 	int active_count, active_limit;
-	uint32_t check_next;
+	// The next piece to look at, and how many wanted ones have been (what the percentage is made of).
+	uint32_t check_next, check_done;
 	bool paused, dirty, completed_pending;
+	// Being checked again on the user's word: what is had is cleared meanwhile, so the state on the drive stays as it was
+	// until the check is through (a torrent just added has nothing on the drive to keep).
+	bool rechecking;
 	// Metadata being fetched from a magnet link's peers.
 	uint8_t *meta;
 	size_t meta_bytes;
@@ -1336,6 +1340,8 @@ static bool name_files(Torrent *t, const char *saved)
 
 static void save_state(Torrent *t)
 {
+	if (t->rechecking)
+		return;
 	char path[TORRENT_DIR + 64];
 	state_path(t, "st", path, sizeof path);
 	char hex[41];
@@ -1654,6 +1660,7 @@ static void start_check(Torrent *t)
 	memset(t->have, 0, (t->pieces + 7) / 8);
 	count_had(t);
 	t->check_next = 0;
+	t->check_done = 0;
 	t->state = TORRENT_CHECKING;
 }
 
@@ -3474,7 +3481,7 @@ static void take_notes(void)
 			add_magnet((const char *)note->data, note->dir, note->choose);
 		} else if (note->kind == NOTE_SELECT) {
 			Torrent *const t = find_torrent(note->hash);
-			if (t && t->info) {
+			if (t && t->info && !t->rechecking) {
 				select_files(t, note->select, note->remove);
 				save_state(t);
 			}
@@ -3485,7 +3492,8 @@ static void take_notes(void)
 				remove_torrent(t, note->command == TORRENT_DELETE);
 			} else if (note->command == TORRENT_PAUSE) {
 				t->paused = true;
-				if (t->state != TORRENT_FAILED) {
+				// A check goes on to its end, and ready() then leaves it paused.
+				if (t->state != TORRENT_FAILED && t->state != TORRENT_CHECKING) {
 					drop_all_peers(t);
 					drop_pieces(t);
 					close_files(t);
@@ -3522,6 +3530,19 @@ static void take_notes(void)
 					ready(t);
 				}
 				save_state(t);
+			} else if (note->command == TORRENT_RECHECK && t->info && t->want && !t->choose && !t->rechecking &&
+					t->state != TORRENT_METADATA && t->state != TORRENT_CHOOSING && t->state != TORRENT_CHECKING) {
+				if (!drive_there(t->dir)) {
+					t->state = TORRENT_FAILED;
+					snprintf(t->message, sizeof t->message, "%s", NO_DRIVE);
+				} else {
+					drop_all_peers(t);
+					drop_pieces(t);
+					close_files(t);
+					t->message[0] = 0;
+					t->rechecking = true;
+					start_check(t);
+				}
 			}
 		}
 		free(note->data);
@@ -3556,10 +3577,12 @@ static void check_step(void)
 				bit_set(t->have, t->check_next);
 			}
 		}
+		t->check_done++;
 		if (++t->check_next == t->pieces) {
 			close_files(t);
 			free(E.check_buffer);
 			E.check_buffer = NULL;
+			t->rechecking = false;
 			ready(t);
 			save_state(t);
 		}
@@ -3635,7 +3658,8 @@ static void publish(void)
 		o->peers = t->peer_count;
 		o->files = t->file_count;
 		o->state = t->state;
-		o->checked = t->state == TORRENT_CHECKING ? (int)((uint64_t)t->check_next * 100 / t->pieces) : 0;
+		o->checked = t->state == TORRENT_CHECKING && t->want_count ?
+			(int)((uint64_t)(t->check_done < t->want_count ? t->check_done : t->want_count) * 100 / t->want_count) : 0;
 	}
 	pthread_mutex_lock(&shared_lock);
 	memcpy(shown, list, sizeof shown);

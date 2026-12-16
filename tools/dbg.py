@@ -9,6 +9,7 @@
     dbg.py put <local file> <console file>      sent, read back and compared
     dbg.py del <console file>
     dbg.py dash | reboot
+    dbg.py unstable                 one start of Metrodash_unstable.xex (the default is the stable Metrodash.xex)
     dbg.py press <button> [...]     on the dashboard: up down left right a b x y lb rb start back
     dbg.py burst <button> [...]     the same, as quickly one after another as hands could (up to 12)
     dbg.py launch <title ID>        the dashboard starts that game
@@ -21,11 +22,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 import sys
 import time
 
 PORT = 7360
+UNSTABLE = "\\Device\\Harddisk0\\Partition1\\PeerPressure\\Metrodash\\Metrodash_unstable.xex"
 
 
 def config():
@@ -124,6 +127,20 @@ def main():
             ask(f"PUT {len(data)} PeerPressure/Metrodash/debug_cmd.txt", data)
             time.sleep(0.8)
         print("sent")
+    elif name == "unstable":
+        # One start of Metrodash_unstable.xex: Config.ini names it, the dashboard names the stable one again as it starts.
+        config_path = "PeerPressure/System/Config.ini"
+        text = ask(f"GET 0 {config_path}").decode("latin-1")
+        new, count = re.subn(r'(?im)^([ \t]*DashboardPath[ \t]*=[ \t]*)"[^"\r\n]*"',
+                             lambda m: m.group(1) + '"' + UNSTABLE + '"', text)
+        if count != 1:
+            sys.exit("no single DashboardPath line in Config.ini")
+        data = new.encode("latin-1")
+        ask(f"PUT {len(data)} {config_path}", data)
+        if ask(f"GET 0 {config_path}") != data:
+            sys.exit("Config.ini differs from what was sent")
+        ask("DASH")
+        print("asked: Metrodash_unstable.xex starts once")
     elif name in ("dash", "reboot"):
         ask(name.upper())
         print("asked")

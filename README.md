@@ -1,4 +1,4 @@
-# Metrodash 1.1
+# Metrodash 1.2
 
 A custom dashboard for the Xbox 360, written in C with the open-source [xsdk](https://github.com/xenosworks/xsdk)
 toolchain (no Microsoft XDK).
@@ -17,7 +17,7 @@ toolchain (no Microsoft XDK).
 
 - Games and apps library with cover art from XboxUnity (with a picker) or Xbox Live, or your own picture
 - Video player (FFmpeg), file manager, torrent client with a web page, FTP server
-- Game installers (ISO to Games on Demand, from folders and zips)
+- Game installers (ISO to Games on Demand, from folders, zip, 7z and RAR files) and title update installing
 - A few minigames, themes and sounds
 - Optional plugins: Bluetooth controllers and audio devices, exFAT drives
 
