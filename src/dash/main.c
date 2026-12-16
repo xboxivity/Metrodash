@@ -1962,10 +1962,10 @@ static bool set_stock_dashboard(void)
 	return set_dashboard_path("");
 }
 
-// The console boots Metrodash.xex, the stable copy. This development tree is installed as Metrodash_unstable.xex and
-// only runs when asked for (tools/dbg.py unstable), which points DashboardPath here for one start: the first thing this
-// does is point it back, so a hang or a power cycle lands on the stable copy. Delete this when the tree becomes stable.
-#define DEV_BUILD 1
+// The console boots Metrodash.xex, the stable copy. A development copy, built with DEV_BUILD defined, is installed as
+// Metrodash_unstable.xex and only runs when asked for (tools/dbg.py unstable), which points DashboardPath there for one start:
+// the first thing it does is point it back, so a hang or a power cycle lands on the stable copy. It never restarts itself.
+// Never define DEV_BUILD in the copy that is installed as Metrodash.xex or released.
 #define STABLE_XEX "\\Device\\Harddisk0\\Partition1\\PeerPressure\\Metrodash\\Metrodash.xex"
 
 // ---- box art: download
@@ -11910,6 +11910,12 @@ static bool restart_once_after_boot(void)
 	}
 	if (!first_start_since_boot())
 		return false;
+	// For debugging the Guide freeze: while game:/norestart.txt is there, no first start restarts.
+	if (file_exists("game:/norestart.txt")) {
+		after_a_dashboard = true;
+		boot_log("start: first start since boot; not restarting (norestart.txt)");
+		return false;
+	}
 	if (take_boot_test()) {
 		// The same moment's wait for the display as the restarted dashboard gets.
 		after_a_dashboard = true;
@@ -12109,7 +12115,9 @@ int main(void)
 #endif
 	const int failed_starts = read_startup_count();
 	if (failed_starts >= 2) {
-		// The stable copy beside this file is tried first; it has the same counting and gives up to the stock one itself.
+#ifdef DEV_BUILD
+		// The stable copy beside the development one is tried first; it has the same counting and gives up to the stock one
+		// itself. Not for the stable copy: it would start itself again, with the count cleared, for ever.
 		if (file_exists("game:/Metrodash.xex")) {
 			xsdk_log_write("recovery: %d starts in a row never got going; starting Metrodash.xex",
 				failed_starts);
@@ -12118,6 +12126,7 @@ int main(void)
 				return 0;
 			xsdk_log_write("recovery: the stable copy didn't start, errno %d", errno);
 		}
+#endif
 		xsdk_log_write("recovery: %d starts in a row never got going; going back to the stock dashboard",
 			failed_starts);
 		(void)set_stock_dashboard();
