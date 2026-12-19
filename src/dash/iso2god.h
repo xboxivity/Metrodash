@@ -24,7 +24,10 @@ typedef struct {
 	volatile bool cancel;
 	// Set once the conversion has begun writing: the package it is making, which is what to take away if it stops short.
 	volatile bool started;
+	// media_id is what the package's files are named for: the media ID of an Xbox 360 game, the title ID of an original Xbox one.
 	uint32_t title_id, media_id;
+	// The kind of package: 0x7000 (a 360 game) or 0x5000 (an original Xbox game). 0 until the image has been looked into.
+	uint32_t content_type;
 	// What went wrong, when the conversion returns other than 0.
 	char message[96];
 } Iso2GodProgress;

@@ -2742,7 +2742,7 @@ static void fm_draw(void)
 			row++;
 		}
 	const int32_t drive_at = HEAD_Y + open_row * 64;
-	rect(left, drive_at, SIDE_W, 60, fm_in_files ? k.surface : k.pick);
+	rect(left, drive_at, SIDE_W, 60, fm_in_files ? k.surface : sel_fill(SEL_DRIVES, k.pick));
 	rect(left, drive_at, 4, 60, accent_color);
 	row = 0;
 	for (int i = 0; i < 4; i++) {
@@ -2771,7 +2771,7 @@ static void fm_draw(void)
 	const int32_t at = LIST_Y + (t->sel - t->first) * ROW;
 	if (fm_count) {
 		if (fm_in_files)
-			rect(cx, at, cw, ROW - 2, k.pick);
+			rect(cx, at, cw, ROW - 2, sel_fill(SEL_FILES, k.pick));
 		else
 			apps_frame(cx, at, cw, ROW - 2, k.dim);
 	}
@@ -2928,7 +2928,7 @@ static void tr_draw_page(int page, int sel)
 			rect(left, TOP + LINE + (i + 1) * ROW - 1, width, 1, theme.row_line);
 		const int32_t at = TOP + LINE + (sel - first) * ROW;
 		if (tr_count)
-			rect(left, at, width, ROW - 1, k.pick);
+			rect(left, at, width, ROW - 1, sel_fill(SEL_DOWNLOADS, k.pick));
 		for (int i = 0; i < ROWS && first + i < tr_count; i++) {
 			const TorrentInfo *const t = &tr_list[first + i];
 			// Its lines stand in the middle of the row.
@@ -3081,7 +3081,7 @@ static void pick_draw(void)
 	rect(left, TOP - 8, width, PICK_ROWS * ROW + 16, k.surface);
 	const int32_t at = TOP + (pick.sel - pick.first) * ROW;
 	if (pick.view_count)
-		rect(left, at, width, ROW - 2, k.pick);
+		rect(left, at, width, ROW - 2, sel_fill(SEL_PICK, k.pick));
 	for (int row = 0; row < PICK_ROWS && pick.first + row < pick.view_count; row++) {
 		const int n = pick.view[pick.first + row];
 		const PickNode *const node = &pick.nodes[n];
@@ -3217,7 +3217,7 @@ static void tfw_draw(void)
 		const uint32_t dim = on ? 0xFFFFFFFF : k.dim;
 		const bool marked_row = tfw_row_marked(n);
 		if (on)
-			rect(x0, y, W, ROW - 1, k.pick);
+			rect(x0, y, W, ROW - 1, sel_fill(SEL_FILE_WINDOW, k.pick));
 		else if (marked_row)
 			rect(x0, y, W, ROW - 1, mix_color(accent_color, k.surface, 0.6f));
 		// A marked one has a bar at its side too, which the highlight doesn't hide.

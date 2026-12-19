@@ -656,7 +656,7 @@ static void media_draw_folders(void)
 	for (int i = 0; i < shown; i++)
 		rect(left, MEDIA_TOP + LINE + (i + 1) * MEDIA_ROW - 1, width, 1, theme.row_line);
 	const int32_t at = MEDIA_TOP + LINE + (sel - first) * MEDIA_ROW;
-	rect(left, at, width, MEDIA_ROW - 1, k.pick);
+	rect(left, at, width, MEDIA_ROW - 1, sel_fill(SEL_MUSIC, k.pick));
 	for (int i = 0; i < shown; i++) {
 		const int j = first + i;
 		const char *const path = media_lib.folders[media_ord[j]];
@@ -719,7 +719,7 @@ static void media_draw_videos(int tab)
 	for (int i = 0; i < shown; i++)
 		rect(left, MEDIA_TOP + LINE + (i + 1) * MEDIA_ROW - 1, width, 1, theme.row_line);
 	const int32_t at = MEDIA_TOP + LINE + (sel - first) * MEDIA_ROW;
-	rect(left, at, width, MEDIA_ROW - 1, k.pick);
+	rect(left, at, width, MEDIA_ROW - 1, sel_fill(SEL_VIDEOS, k.pick));
 	for (int i = 0; i < shown; i++) {
 		const MediaItem *const item = media_list_item(tab, first + i);
 		const int32_t y = MEDIA_TOP + LINE + i * MEDIA_ROW + 3;
@@ -775,7 +775,7 @@ static void media_draw_settings(void)
 		const int32_t y = y0 + i * SET_ROW;
 		const bool on = i == media_setting_sel;
 		const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
-		rect(x0, y, LIST_W, SET_ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
+		rect(x0, y, LIST_W, SET_ROW - 1, on ? sel_fill(SEL_MEDIA_SETTINGS, accent_dark()) : COLOR_ROW_BG);
 		rect(x0, y + SET_ROW - 1, LIST_W, 1, theme.row_line);
 		icon_draw(icons[i], x0 + 18, y + (SET_ROW - ICON_PX) / 2, ICON_PX, ICON_PX, ink);
 		txt_scaled(x0 + 18 + ICON_PX + 14, y + 32, FONT_MEDIUM, TEXT, ink, names[i]);

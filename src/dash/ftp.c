@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "ftp.h"
+#include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/net.h"
 
@@ -37,8 +38,42 @@ typedef struct {
 	const char *drive;
 } Mount;
 
+// The first MOUNTS_PUBLIC are always there. The rest are the partitions that have no drive name, which are given one
+// (device_links), and "Device", the kernel's own device tree: they reach the console's system files, so they are only there
+// when game:\ftpdevices.txt exists (read when the server starts).
+enum { MOUNTS_PUBLIC = 5 };
+static bool devices_on;
 static const Mount mounts[] = { { "Hdd1", "hdd:" }, { "Usb0", "usb0:" }, { "Usb1", "usb1:" }, { "Usb2", "usb2:" },
-	{ "Game", "game:" } };
+	{ "Game", "game:" }, { "SysExt", "sysext:" }, { "SysPart", "syspart:" }, { "Part0", "part0:" }, { "Cache0", "cache0:" },
+	{ "Cache1", "cache1:" }, { "Flash", "flash:" }, { "HddX", "hddx:" }, { "Device", "/Device" } };
+
+static const struct {
+	const char *link, *device;
+} device_links[] = {
+	{ "\\??\\sysext:", "\\Device\\Harddisk0\\SystemExtPartition" },
+	{ "\\??\\syspart:", "\\Device\\Harddisk0\\SystemPartition" },
+	{ "\\??\\part0:", "\\Device\\Harddisk0\\Partition0" },
+	{ "\\??\\cache0:", "\\Device\\Harddisk0\\Cache0" },
+	{ "\\??\\cache1:", "\\Device\\Harddisk0\\Cache1" },
+	{ "\\??\\flash:", "\\Device\\Flash" },
+};
+
+static void make_device_links(void)
+{
+	devices_on = access("game:/ftpdevices.txt", F_OK) == 0;
+	if (!devices_on)
+		return;
+	for (size_t i = 0; i < sizeof device_links / sizeof device_links[0]; i++) {
+		const ANSI_STRING link = { (uint16_t)strlen(device_links[i].link), (uint16_t)(strlen(device_links[i].link) + 1),
+			device_links[i].link };
+		const ANSI_STRING target = { (uint16_t)strlen(device_links[i].device), (uint16_t)(strlen(device_links[i].device) + 1),
+			device_links[i].device };
+		(void)ObDeleteSymbolicLink(&link);
+		const NTSTATUS status = ObCreateSymbolicLink(&link, &target);
+		if (!NT_SUCCESS(status))
+			xsdk_log_write("ftp: linking %s failed: 0x%08X", device_links[i].link, (unsigned)status);
+	}
+}
 
 static volatile bool ftp_up;
 
@@ -103,7 +138,7 @@ static int real_path(const char *virt, char *real, size_t real_bytes)
 	const char *rest = virt + 1;
 	const char *slash = strchr(rest, '/');
 	const size_t name_bytes = slash ? (size_t)(slash - rest) : strlen(rest);
-	for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++) {
+	for (size_t i = 0; i < (devices_on ? sizeof mounts / sizeof mounts[0] : (size_t)MOUNTS_PUBLIC); i++) {
 		if (strlen(mounts[i].name) == name_bytes && strncasecmp(rest, mounts[i].name, name_bytes) == 0) {
 			snprintf(real, real_bytes, "%s/%s", mounts[i].drive, slash ? slash + 1 : "");
 			return 0;
@@ -210,7 +245,7 @@ static void cmd_list(Session *s, const char *arg, bool names_only)
 	}
 	char line[PATH_BYTES + 120];
 	if (kind == 1) {
-		for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++) {
+		for (size_t i = 0; i < (devices_on ? sizeof mounts / sizeof mounts[0] : (size_t)MOUNTS_PUBLIC); i++) {
 			list_entry(line, sizeof line, mounts[i].name, true, 0, names_only);
 			send_all(data, line, strlen(line));
 		}
@@ -488,6 +523,7 @@ static void *server_thread(void *argument)
 
 void ftp_start(void)
 {
+	make_device_links();
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, server_thread, NULL) == 0)
 		(void)pthread_detach(thread);

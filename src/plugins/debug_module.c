@@ -29,6 +29,10 @@
 #define TRIES_PATH HOME "debug.tries"
 #define LOG_FOLDER HOME "logs"
 #define LOG_PATH HOME "logs\\debuglink.log"
+// The settings' Logging switch (logging.c): while this file is there nothing is written to the log.
+#define NOLOG_PATH HOME "nolog.txt"
+static bool no_log;
+#define xsdk_plugin_log(...) (no_log ? (void)0 : xsdk_plugin_log(__VA_ARGS__))
 
 enum {
 	PORT = 7360,
@@ -512,6 +516,10 @@ void plugin_main(HANDLE module)
 	if (file_size(LOG_PATH, &size) && size > 128 * 1024)
 		(void)delete_file(LOG_PATH);
 	xsdk_plugin_log_open(LOG_PATH);
+	{
+		uint64_t marker;
+		no_log = file_size(NOLOG_PATH, &marker);
+	}
 	if (!read_config()) {
 		xsdk_plugin_log("debuglink: no usable debug.txt; unloading");
 		(void)delete_file(TRIES_PATH);
@@ -565,6 +573,9 @@ void plugin_main(HANDLE module)
 				sleep_ms(1000);
 			}
 		}
+		// The switch may have been moved since.
+		uint64_t marker;
+		no_log = file_size(NOLOG_PATH, &marker);
 		// Having run for half a minute, this start has proved itself.
 		if (!proved && (seconds += 3) >= 30) {
 			(void)delete_file(TRIES_PATH);

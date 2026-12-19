@@ -169,8 +169,9 @@ typedef struct {
 	uint32_t folders;
 	// What the directory walk found: the furthest byte any entry reaches, and default.xex.
 	uint64_t max_extent;
-	bool have_xex;
+	bool have_xex, have_xbe;
 	uint32_t xex_sector, xex_size;
+	uint32_t xbe_sector, xbe_size;
 	bool failed;
 } Image;
 
@@ -243,6 +244,10 @@ static void walk_directory(Image *image, uint32_t sector, uint32_t size, int dep
 				image->have_xex = true;
 				image->xex_sector = entry_sector;
 				image->xex_size = entry_size;
+			} else if (depth == 0 && name_length == 11 && !strncasecmp((const char *)name, "default.xbe", 11)) {
+				image->have_xbe = true;
+				image->xbe_sector = entry_sector;
+				image->xbe_size = entry_size;
 			}
 		}
 	}
@@ -252,6 +257,9 @@ static void walk_directory(Image *image, uint32_t sector, uint32_t size, int dep
 typedef struct {
 	uint32_t media_id, version, base_version, title_id;
 	uint8_t platform, executable_type, disc_number, disc_count;
+	// What a package is of: 0x7000 for a 360 game; 0x5000 for an original Xbox one, which has no media ID (name_id, its title
+	// ID, names the files instead, and media_id, which goes in the header, is 0).
+	uint32_t content_type, name_id;
 } ExecutionInfo;
 
 static int read_execution_info(const Image *image, ExecutionInfo *info, Iso2GodProgress *progress)
@@ -267,13 +275,19 @@ static int read_execution_info(const Image *image, ExecutionInfo *info, Iso2GodP
 		fail(progress, "default.xex isn't an Xbox 360 executable");
 	} else {
 		const uint32_t count = be32(header + 0x14);
+		char why[80];
+		snprintf(why, sizeof why, "not in %u headers (%d read)", (unsigned)count, (int)got);
 		for (uint32_t i = 0; i < count && 0x18 + i * 8 + 8 <= (uint32_t)got; i++) {
 			if (be32(header + 0x18 + i * 8) != 0x00040006)
 				continue;
+			// The block can be anywhere in the file's header, past what was read here: it is fetched from where it is.
 			const uint32_t offset = be32(header + 0x18 + i * 8 + 4);
-			if (offset + 16 > (uint32_t)got)
+			uint8_t p[20];
+			if ((uint64_t)offset + sizeof p > image->xex_size ||
+				image->source->read(image->source->context, at + offset, p, sizeof p) != (int64_t)sizeof p) {
+				snprintf(why, sizeof why, "can't read 0x%X of %u", (unsigned)offset, (unsigned)image->xex_size);
 				continue;
-			const uint8_t *const p = header + offset;
+			}
 			info->media_id = be32(p);
 			info->version = be32(p + 4);
 			info->base_version = be32(p + 8);
@@ -282,10 +296,43 @@ static int read_execution_info(const Image *image, ExecutionInfo *info, Iso2GodP
 			info->executable_type = p[17];
 			info->disc_number = p[18];
 			info->disc_count = p[19];
+			info->content_type = 0x7000;
+			info->name_id = info->media_id;
 			result = 0;
 		}
 		if (result != 0)
-			fail(progress, "No title information in default.xex");
+			snprintf(progress->message, sizeof progress->message, "No title info in default.xex: %.60s", why);
+	}
+	free(header);
+	return result;
+}
+
+// An original Xbox game's default.xbe: the title ID is in its certificate, which the header says where to find.
+static int read_xbe_info(const Image *image, ExecutionInfo *info, Iso2GodProgress *progress)
+{
+	enum { XBE_READ = 0x2000 };
+	uint8_t *const header = calloc(XBE_READ, 1);
+	if (!header)
+		return fail(progress, "Out of memory");
+	const uint64_t at = image->root_offset + (uint64_t)image->xbe_sector * SECTOR_BYTES;
+	const int64_t got = image->source->read(image->source->context, at, header, XBE_READ);
+	int result = -1;
+	if (got < 0x180 || memcmp(header, "XBEH", 4)) {
+		fail(progress, "default.xbe isn't an Xbox executable");
+	} else {
+		const uint32_t base = le32(header + 0x104), cert = le32(header + 0x118);
+		if (cert < base || (uint64_t)(cert - base) + 0x10 > (uint64_t)got || le32(header + (cert - base) + 8) == 0) {
+			fail(progress, "No title info in default.xbe");
+		} else {
+			memset(info, 0, sizeof *info);
+			info->title_id = le32(header + (cert - base) + 8);
+			info->media_id = 0;
+			info->name_id = info->title_id;
+			info->content_type = 0x5000;
+			info->disc_number = 1;
+			info->disc_count = 1;
+			result = 0;
+		}
 	}
 	free(header);
 	return result;
@@ -300,10 +347,12 @@ static int image_open(const Iso2GodSource *source, Iso2GodProgress *progress, Im
 	walk_directory(image, image->root_sector, image->root_size, 0);
 	if (image->failed)
 		return fail(progress, "The disc image's file list couldn't be read");
-	if (!image->have_xex)
-		return fail(progress, "No default.xex in the image (only Xbox 360 games are supported)");
-	if (read_execution_info(image, info, progress) != 0)
+	if (!image->have_xex && !image->have_xbe)
+		return fail(progress, "No default.xex or default.xbe in the image");
+	memset(info, 0, sizeof *info);
+	if (image->have_xex ? read_execution_info(image, info, progress) != 0 : read_xbe_info(image, info, progress) != 0)
 		return -1;
+	progress->content_type = info->content_type;
 	// The data worth keeping: up to the furthest file, the volume descriptor and the root table included.
 	uint64_t used = 0x21 * (uint64_t)SECTOR_BYTES;
 	const uint64_t root_end = (uint64_t)image->root_sector * SECTOR_BYTES + image->root_size;
@@ -323,7 +372,7 @@ int iso2god_inspect(const Iso2GodSource *source, Iso2GodProgress *progress, uint
 	if (image_open(source, progress, &image, &info, data_bytes) != 0)
 		return -1;
 	*title_id = info.title_id;
-	*media_id = info.media_id;
+	*media_id = info.name_id;
 	*disc_number = info.disc_number;
 	*disc_count = info.disc_count;
 	return 0;
@@ -431,15 +480,15 @@ int iso2god_convert(const Iso2GodSource *source, const char *dest_root, const ch
 
 	char title_dir[320], type_dir[336], data_dir[352], header_path[352];
 	snprintf(title_dir, sizeof title_dir, "%s/%08X", dest_root, (unsigned)info.title_id);
-	snprintf(type_dir, sizeof type_dir, "%s/00007000", title_dir);
-	snprintf(data_dir, sizeof data_dir, "%s/%08X.data", type_dir, (unsigned)info.media_id);
-	snprintf(header_path, sizeof header_path, "%s/%08X", type_dir, (unsigned)info.media_id);
+	snprintf(type_dir, sizeof type_dir, "%s/%08X", title_dir, (unsigned)info.content_type);
+	snprintf(data_dir, sizeof data_dir, "%s/%08X.data", type_dir, (unsigned)info.name_id);
+	snprintf(header_path, sizeof header_path, "%s/%08X", type_dir, (unsigned)info.name_id);
 	make_folder(dest_root);
 	make_folder(title_dir);
 	make_folder(type_dir);
 	make_folder(data_dir);
 	progress->title_id = info.title_id;
-	progress->media_id = info.media_id;
+	progress->media_id = info.name_id;
 	progress->started = true;
 
 	uint8_t *const buffer = malloc(SUBPART_BYTES);
@@ -548,7 +597,7 @@ static int finish_package(const char *data_dir, const char *header_path, const E
 	memcpy(header, GOD_TEMPLATE, sizeof GOD_TEMPLATE);
 	put_u24_be(header + 0x0392, (uint32_t)block_count);
 	put_u16_be(header + 0x0395, 0);
-	put_u32_be(header + 0x0344, 0x7000);
+	put_u32_be(header + 0x0344, info->content_type ? info->content_type : 0x7000);
 	put_u32_le(header + 0x03A0, (uint32_t)part_count);
 	put_u32_be(header + 0x03A4, (uint32_t)((last_part_bytes + (part_count - 1) * (uint64_t)PART_FULL_BYTES) / 0x100));
 	put_u32_be(header + 0x0354, info->media_id);
@@ -786,7 +835,7 @@ int iso2god_convert_stream(const Iso2GodStream *stream, const char *work_dir, co
 	if (data_bytes > written.bytes)
 		return fail(progress, "The disc image is cut short");
 	progress->title_id = info.title_id;
-	progress->media_id = info.media_id;
+	progress->media_id = info.name_id;
 
 	// The parts past the game's data hold the disc's filling.
 	const uint64_t block_count = (data_bytes + BLOCK_BYTES - 1) / BLOCK_BYTES;
@@ -812,9 +861,9 @@ int iso2god_convert_stream(const Iso2GodStream *stream, const char *work_dir, co
 
 	char title_dir[320], type_dir[336], data_dir[352], header_path[352];
 	snprintf(title_dir, sizeof title_dir, "%s/%08X", dest_root, (unsigned)info.title_id);
-	snprintf(type_dir, sizeof type_dir, "%s/00007000", title_dir);
-	snprintf(data_dir, sizeof data_dir, "%s/%08X.data", type_dir, (unsigned)info.media_id);
-	snprintf(header_path, sizeof header_path, "%s/%08X", type_dir, (unsigned)info.media_id);
+	snprintf(type_dir, sizeof type_dir, "%s/%08X", title_dir, (unsigned)info.content_type);
+	snprintf(data_dir, sizeof data_dir, "%s/%08X.data", type_dir, (unsigned)info.name_id);
+	snprintf(header_path, sizeof header_path, "%s/%08X", type_dir, (unsigned)info.name_id);
 	make_folder(dest_root);
 	make_folder(title_dir);
 	make_folder(type_dir);

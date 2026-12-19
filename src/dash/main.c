@@ -59,7 +59,10 @@ enum {
 	BUFFERS = 3,
 	SWAP_INTERVAL = 1,
 	BEGIN_TIMEOUT_MS = 5000,
-	MAX_GAMES = 64,
+		// The slots of the game arrays: the games, then the tiles that are no game (the last nine, below). With 64 a drive held only 55
+	// games, and a scan dropped the rest; 512 holds 503. A cover's texture is made when it is shown and freed when it has been
+	// off screen for long (see COVER_KEEP), so the number of games doesn't set the memory the covers take.
+	MAX_GAMES = 512,
 	// The last slot of the game arrays is the All games tile's, which is no game.
 	ALL_TILE = MAX_GAMES - 1,
 	// The GOD installer's tile in the apps tab, which is no game: it opens the installer.
@@ -107,8 +110,8 @@ const XsdkNetworkLimits xsdk_network_limits = {
 	.stream_sockets = 96, .datagram_sockets = 24, .receive_kb = 63, .send_kb = 63,
 };
 
-static const uint32_t content_types[] = { 0x00007000, 0x00080000, 0x000D0000, 0x00004000 };
-static const char *const type_dirs[] = { "00007000", "00080000", "000D0000", "00004000" };
+static const uint32_t content_types[] = { 0x00007000, 0x00080000, 0x000D0000, 0x00004000, 0x00005000 };
+static const char *const type_dirs[] = { "00007000", "00080000", "000D0000", "00004000", "00005000" };
 
 typedef struct {
 	char name[NAME_BYTES];
@@ -1469,12 +1472,22 @@ static void bt_load_plugin(void)
 // ---- debuglink.xex: the debugging plugin (src/plugins/debug_module.c), loaded only when debug.txt is beside the dashboard.
 // debug.tries counts the loads that never proved themselves (the plugin removes it once it has run for half a minute): after
 // three it is left alone until the file is deleted.
+// The settings' "Debugging plugin" row, only there when both files are: nodebug.txt beside the dashboard keeps it from loading.
+// Looked up once, as the row is drawn every frame.
+static bool debuglink_there, debuglink_off;
+// Reboot is the last row but one of that page and Turn off the last, with the debugging row above them when it is there.
+static uint32_t reboot_row(void)
+{
+	return debuglink_there ? 5u : 4u;
+}
+
 static void debuglink_start(void)
 {
 	typedef NTSTATUS (*LoadImageCall)(const char *path, uint32_t type, uint32_t version, HANDLE *module);
 	HANDLE module = 0;
-	if (access("game:/debug.txt", F_OK) != 0 || access("game:/debuglink.xex", F_OK) != 0 ||
-		XexGetModuleHandle("debuglink.xex", &module) == 0 || XboxKrnlVersion->build != 17559)
+	debuglink_there = access("game:/debug.txt", F_OK) == 0 && access("game:/debuglink.xex", F_OK) == 0;
+	debuglink_off = access("game:/nodebug.txt", F_OK) == 0;
+	if (!debuglink_there || debuglink_off || XexGetModuleHandle("debuglink.xex", &module) == 0 || XboxKrnlVersion->build != 17559)
 		return;
 	char digit = '0';
 	int fd = open("game:/debug.tries", O_RDONLY);
@@ -2449,6 +2462,11 @@ static int cover_state[MAX_GAMES];
 static float cover_fade[MAX_GAMES];
 static XsdkTexture cover_texture[MAX_GAMES];
 static float cover_u[MAX_GAMES], cover_v[MAX_GAMES];
+// The frame a cover was last asked for by a tile that was on the screen: only those are loaded, and, over COVER_KEEP loaded, the
+// ones not wanted for longest are freed (not before COVER_IDLE frames, so the GPU is done with them).
+enum { COVER_KEEP = 80, COVER_IDLE = 120 };
+static uint32_t cover_frame = 1000;
+static uint32_t cover_seen[MAX_GAMES];
 
 static void write_gpu(volatile uint32_t *memory, const void *data, uint32_t size_bytes)
 {
@@ -2863,9 +2881,28 @@ static int cover_job_state(void)
 }
 
 // Once a frame: puts a decoded cover into its texture, then asks for the next one that is waiting.
+static void cover_evict(void)
+{
+	unsigned loaded = 0;
+	uint32_t oldest = MAX_GAMES;
+	for (uint32_t i = 0; i < game_count; i++) {
+		if (cover_state[i] != 1)
+			continue;
+		loaded++;
+		if (cover_frame - cover_seen[i] > COVER_IDLE && (oldest == MAX_GAMES || cover_seen[i] < cover_seen[oldest]))
+			oldest = i;
+	}
+	// One a frame: freeing is cheap, and the load is the slow part.
+	if (loaded > COVER_KEEP && oldest != MAX_GAMES) {
+		xsdk_texture_free(&cover_texture[oldest]);
+		cover_state[oldest] = 0;
+	}
+}
+
 static void cover_job_step(void)
 {
 	static int started;
+	cover_evict();
 	if (!started) {
 		pthread_t thread;
 		started = pthread_create(&thread, NULL, cover_job_main, NULL) == 0 ? 1 : -1;
@@ -2899,7 +2936,7 @@ static void cover_job_step(void)
 		return;
 	}
 	for (uint32_t i = 0; i < game_count; i++) {
-		if (cover_state[i] != 0 || !cover_ready[i])
+		if (cover_state[i] != 0 || !cover_ready[i] || cover_frame - cover_seen[i] > 3)
 			continue;
 		// Without the thread the cover is decoded here, one a frame.
 		if (started < 0) {
@@ -3300,6 +3337,7 @@ static void draw_quad(const XsdkTexture *texture, int32_t x, int32_t y, int32_t 
 // A cover: the art below the Xbox 360 banner, from just under COVER_CROP rows to the picture's last row.
 static void draw_cover(uint32_t i, int32_t x, int32_t y, int32_t w, int32_t h, float alpha)
 {
+	cover_seen[i] = cover_frame;
 	draw_quad(&cover_texture[i], x, y, w, h, 0.0f, ((float)COVER_CROP + 0.5f) / TEX_H, cover_u[i], cover_v[i], alpha);
 }
 
@@ -3747,8 +3785,66 @@ static bool is_extra_disc(uint32_t i)
 	return false;
 }
 
+// Games installed since the last time the lists were built go to the head of the played list, so they show on the games tab
+// at once instead of after the ones played. game:\\seen.txt keeps the title IDs listed before; with no such file (the first
+// time) everything is taken as known.
+static void note_new_games(void)
+{
+	char text[MAX_GAMES * 9 + 16];
+	uint32_t seen[MAX_GAMES];
+	uint32_t fresh[RECENT_MAX];
+	unsigned seen_count = 0, fresh_count = 0;
+	bool had = false;
+	const int fd = open("game:/seen.txt", O_RDONLY);
+	if (fd >= 0) {
+		const ssize_t got = read(fd, text, sizeof text - 1);
+		close(fd);
+		if (got > 0) {
+			had = true;
+			text[got] = 0;
+			const char *at = text;
+			while (*at && seen_count < MAX_GAMES) {
+				char *end;
+				const unsigned long id = strtoul(at, &end, 16);
+				if (end == at) {
+					at++;
+					continue;
+				}
+				seen[seen_count++] = (uint32_t)id;
+				at = end;
+			}
+		}
+	}
+	size_t length = 0;
+	for (uint32_t i = 0; i < game_count; i++) {
+		if (games[i].title_id == 0 || is_app(i) || is_extra_disc(i))
+			continue;
+		bool known = false;
+		for (unsigned s = 0; s < seen_count && !known; s++)
+			known = seen[s] == games[i].title_id;
+		for (unsigned s = 0; s < fresh_count && !known; s++)
+			known = fresh[s] == games[i].title_id;
+		if (!known && had && fresh_count < RECENT_MAX)
+			fresh[fresh_count++] = games[i].title_id;
+		else if (!known && had)
+			continue;
+		length += (size_t)snprintf(text + length, sizeof text - length, "%08X\n", (unsigned)games[i].title_id);
+	}
+	if (!fresh_count && had)
+		return;
+	const int out = open("game:/seen.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (out >= 0) {
+		(void)write(out, text, length);
+		close(out);
+	}
+	// The last of them first, so the first ends up at the head.
+	for (unsigned f = fresh_count; f > 0; f--)
+		save_last_played(fresh[f - 1]);
+}
+
 static void build_lists(void)
 {
+	note_new_games();
 	uint32_t recent[RECENT_MAX];
 	const int recent_count = read_recent(recent, RECENT_MAX);
 	bool taken[MAX_GAMES] = { false };
@@ -4248,6 +4344,39 @@ static uint32_t accent_dark(void)
 	return mix_color(accent_color, 0xFF000000, bg_index == BG_XBOX ? 0.14f : 0.42f);
 }
 
+// A press of A makes the chosen row of the list in front flash, as the console's own Guide menus do: it lights up and fades back
+// in a quarter of a second. Every list draws its chosen row's fill through sel_fill, with its own number. The list drawn last in a
+// frame is the one in front (a menu over a page), and the next press of A flashes that one; whatever it opens, the row keeps
+// its flash. Tiles aren't lists and don't take part.
+enum { SEL_NONE, SEL_SETTINGS, SEL_FLYOUT, SEL_DETAILS, SEL_FILES, SEL_DRIVES, SEL_DOWNLOADS, SEL_PICK, SEL_FILE_WINDOW, SEL_MUSIC,
+	SEL_VIDEOS, SEL_MEDIA_SETTINGS, SEL_INSTALL, SEL_PLAY };
+enum { ROW_FLASH_MS = 240 };
+static int sel_site_drawn, sel_site_front, row_flash_site;
+static unsigned row_flash_at;
+
+// Once a frame, before the input: what was drawn last frame is in front now; and when A went down, that list flashes.
+static void row_flash_frame(bool pressed)
+{
+	sel_site_front = sel_site_drawn;
+	sel_site_drawn = SEL_NONE;
+	if (pressed && sel_site_front != SEL_NONE) {
+		row_flash_site = sel_site_front;
+		row_flash_at = scan_ms();
+	}
+}
+
+static uint32_t sel_fill(int site, uint32_t color)
+{
+	sel_site_drawn = site;
+	if (site != row_flash_site)
+		return color;
+	const unsigned age = scan_ms() - row_flash_at;
+	if (age >= ROW_FLASH_MS)
+		return color;
+	const float left = 1.0f - (float)age / (float)ROW_FLASH_MS;
+	return mix_color(color, 0xFFFFFFFF, 0.55f * left * left);
+}
+
 // Two small textures, white and black with an alpha that varies: a shine from the top left corner, and a shade towards the
 // bottom right. They're stretched over a tile, so the glow is as wide as the tile is.
 static XsdkTexture shine_texture, shade_texture;
@@ -4457,6 +4586,7 @@ static void draw_tile(uint32_t game, int32_t x, int32_t y, int32_t w, int32_t h,
 	}
 	(void)selected;
 	char name[NAME_BYTES];
+	cover_seen[game] = cover_frame;
 	if (cover_state[game] == 1) {
 		// A cover fading in shows the panel through it.
 		if (cover_fade[game] < 1.0f)
@@ -5327,7 +5457,7 @@ static void draw_details(uint32_t game)
 		const int32_t y = py + i * SET_ROW;
 		const bool on = i == detail_sel;
 		const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
-		rect(px, y, LIST_W, SET_ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
+		rect(px, y, LIST_W, SET_ROW - 1, on ? sel_fill(SEL_DETAILS, accent_dark()) : COLOR_ROW_BG);
 		rect(px, y + SET_ROW - 1, LIST_W, 1, theme.row_line);
 		icon_draw(action_icons[i], px + 18, y + (SET_ROW - ICON_PX) / 2, ICON_PX, ICON_PX, ink);
 		txt_scaled(px + 18 + ICON_PX + 14, y + 32, FONT_MEDIUM, TEXT, ink, actions[i]);
@@ -7252,7 +7382,7 @@ static void iso_inspect_item(IsoItem *item)
 			if (disc_count > 1 && disc_number > 0)
 				item->disc = disc_number;
 			char package[200];
-			snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/00007000/%08X", (unsigned)title, (unsigned)media);
+			snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/%08X/%08X", (unsigned)title, (unsigned)(probe.content_type ? probe.content_type : 0x7000), (unsigned)media);
 			struct stat info;
 			item->installed = stat(package, &info) == 0;
 		}
@@ -7263,14 +7393,14 @@ static void iso_inspect_item(IsoItem *item)
 
 // Takes away the package an image's conversion had begun: its data folder and its header, and the folders round them if
 // nothing else is in them.
-static void iso_remove_package(uint32_t title_id, uint32_t media_id)
+static void iso_remove_package(uint32_t title_id, uint32_t media_id, uint32_t type)
 {
 	char data[200], path[200];
-	snprintf(data, sizeof data, "hdd:/Content/0000000000000000/%08X/00007000/%08X.data", (unsigned)title_id, (unsigned)media_id);
+	snprintf(data, sizeof data, "hdd:/Content/0000000000000000/%08X/%08X/%08X.data", (unsigned)title_id, (unsigned)type, (unsigned)media_id);
 	delete_tree(data, 0);
-	snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%08X/00007000/%08X", (unsigned)title_id, (unsigned)media_id);
+	snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%08X/%08X/%08X", (unsigned)title_id, (unsigned)type, (unsigned)media_id);
 	(void)unlink(path);
-	snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%08X/00007000", (unsigned)title_id);
+	snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%08X/%08X", (unsigned)title_id, (unsigned)type);
 	(void)rmdir(path);
 	snprintf(path, sizeof path, "hdd:/Content/0000000000000000/%08X", (unsigned)title_id);
 	(void)rmdir(path);
@@ -7318,8 +7448,13 @@ static void *iso_convert_thread(void *argument)
 		uint8_t disc_number = 0, disc_count = 0;
 		if (iso2god_inspect(&source, &probe, &title, &media, &data_bytes, &disc_number, &disc_count) == 0) {
 			char package[200];
-			snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/00007000/%08X", (unsigned)title, (unsigned)media);
+			snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/%08X/%08X", (unsigned)title, (unsigned)(probe.content_type ? probe.content_type : 0x7000), (unsigned)media);
 			struct stat there;
+			if (stat(package, &there) == 0 && probe.content_type == 0x5000) {
+				snprintf(god_message, sizeof god_message, "Already installed: delete it first");
+				result = -1;
+				goto out;
+			}
 			if (stat(package, &there) == 0) {
 				// A game installed before its disc's add-ons were: they are what is added now.
 				char reason[64] = "";
@@ -7339,7 +7474,7 @@ static void *iso_convert_thread(void *argument)
 		result = iso2god_convert(&source, "hdd:/Content/0000000000000000", item.name, &iso_progress);
 			// Stopped short, by a cancel or by a failure: what was written goes.
 			if (result != 0 && iso_progress.started)
-				iso_remove_package(iso_progress.title_id, iso_progress.media_id);
+				iso_remove_package(iso_progress.title_id, iso_progress.media_id, iso_progress.content_type ? iso_progress.content_type : 0x7000);
 		xsdk_log_write("install: image conversion returned %d: %s", result, iso_progress.message);
 		if (result != 0 && iso_progress.message[0])
 			snprintf(god_message, sizeof god_message, "%s", iso_progress.message);
@@ -7349,9 +7484,11 @@ out:
 	if (result == 0 && (item.zip || iso_progress.started)) {
 		char package[200], reason[64] = "";
 		int added = 0;
-		snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/00007000/%08X", (unsigned)iso_progress.title_id,
-			(unsigned)iso_progress.media_id);
-		result = addons_install(package, &iso_progress.total, &iso_progress.done, &iso_progress.cancel, reason, sizeof reason, &added);
+		snprintf(package, sizeof package, "hdd:/Content/0000000000000000/%08X/%08X/%08X", (unsigned)iso_progress.title_id,
+			(unsigned)(iso_progress.content_type ? iso_progress.content_type : 0x7000), (unsigned)iso_progress.media_id);
+		// An original Xbox game has no add-ons.
+		if (iso_progress.content_type != 0x5000)
+			result = addons_install(package, &iso_progress.total, &iso_progress.done, &iso_progress.cancel, reason, sizeof reason, &added);
 		if (result == -1)
 			snprintf(god_message, sizeof god_message, "Game installed. Add-ons: %.60s", reason);
 	}
@@ -8141,9 +8278,15 @@ fly_set(&out[0], "Reboot now", "", "Restarts the console. Anything open is close
 		fly_set(&out[3], "Logging", logging_on() ? "On" : "Off",
 			"Write log files, which help to find faults. Off writes none, by the dashboard or its drivers. Logs already written are kept.",
 			0, ICON_FOLDER);
-		fly_set(&out[4], "Reboot console", "", "Restart the whole console. A menu asks first.", 0, ICON_POWER);
-		fly_set(&out[5], "Turn off console", "", "Switch the console off. A menu asks first.", 0, ICON_POWER);
-		return 6;
+		if (debuglink_there)
+			fly_set(&out[4], "Debugging plugin",
+				debuglink_off ? (remote_on ? "Off after a reboot" : "Off") : (remote_on ? "On" : "On after a restart"),
+				"Lets one computer on your network read and write the console's files and restart it. Once loaded it stays until the console is rebooted.",
+				0, ICON_SERVER);
+		// These two stay at the bottom.
+		fly_set(&out[reboot_row()], "Reboot console", "", "Restart the whole console. A menu asks first.", 0, ICON_POWER);
+		fly_set(&out[reboot_row() + 1u], "Turn off console", "", "Switch the console off. A menu asks first.", 0, ICON_POWER);
+		return (int)reboot_row() + 2;
 	}
 }
 // The Microsoft dashboard, once: Config.ini keeps naming this one, so the next start comes back here.
@@ -8246,6 +8389,18 @@ static bool fly_activate(int cat, int index, bool *confirming)
 			time_sync_begin();
 			return false;
 		}
+		if (index == 4 && debuglink_there) {
+			if (debuglink_off) {
+				debuglink_off = unlink("game:/nodebug.txt") != 0;
+			} else {
+				const int fd = open("game:/nodebug.txt", O_WRONLY | O_CREAT, 0666);
+				if (fd >= 0) {
+					close(fd);
+					debuglink_off = true;
+				}
+			}
+			return false;
+		}
 		if (index >= 4)
 			return false;
 		if (index == 0) {
@@ -8276,7 +8431,7 @@ static void draw_settings_page_for(int page, uint32_t forced_sel)
 	const int count = fly_items(page, items, ui_pad_connected, ui_confirming);
 	fly_drawing_page = false;
 	// While a choice menu is open over the colours page, the row it was opened from stays chosen here.
-	const uint32_t shown_sel = forced_sel != 0xFFFFFFFFu ? forced_sel : flyout == LIGHT_COLOUR_PAGE ? 0u : flyout == LIGHT_LEVEL_PAGE ? 1u : flyout == SPEAKER_PAGE ? 2u : flyout == WARN_PAGE ? guard_back_sel : flyout == BUTTONS_PAGE ? 2u : flyout == VOLUME_PAGE ? 1u : flyout == 17 ? 1u : flyout == 18 ? 2u : flyout == 19 ? 4u : flyout == 23 ? 5u : flyout == 20 ? 0u : flyout == 21 ? 3u : flyout >= 9 ? 2u : flyout >= 6 ? (uint32_t)(flyout - 6) : fly_sel;
+	const uint32_t shown_sel = forced_sel != 0xFFFFFFFFu ? forced_sel : flyout == LIGHT_COLOUR_PAGE ? 0u : flyout == LIGHT_LEVEL_PAGE ? 1u : flyout == SPEAKER_PAGE ? 2u : flyout == WARN_PAGE ? guard_back_sel : flyout == BUTTONS_PAGE ? 2u : flyout == VOLUME_PAGE ? 1u : flyout == 17 ? 1u : flyout == 18 ? 2u : flyout == 19 ? reboot_row() : flyout == 23 ? reboot_row() + 1u : flyout == 20 ? 0u : flyout == 21 ? 3u : flyout >= 9 ? 2u : flyout >= 6 ? (uint32_t)(flyout - 6) : fly_sel;
 	const uint32_t chosen = shown_sel < (uint32_t)count ? shown_sel : 0;
 	const int32_t x0 = ((int32_t)screen_w - LIST_W - DESC_W) / 2, y0 = PAGE_TOP;
 	rect(x0, y0, LIST_W, PANEL_H, COLOR_ROW_BG);
@@ -8305,7 +8460,7 @@ static void draw_settings_page_for(int page, uint32_t forced_sel)
 			continue;
 		const bool on = (uint32_t)i == chosen;
 		const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
-		rect(x0, y, LIST_W, SET_ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
+		rect(x0, y, LIST_W, SET_ROW - 1, on ? sel_fill(SEL_SETTINGS, accent_dark()) : COLOR_ROW_BG);
 		rect(x0, y + SET_ROW - 1, LIST_W, 1, theme.row_line);
 		int32_t tx = x0 + 18;
 		if (items[i].swatch) {
@@ -9140,7 +9295,7 @@ static void draw_play_window(int32_t gx, int32_t gy, int32_t gw, int32_t gh)
 			else
 				snprintf(value, sizeof value, "%s  %s%s", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", size,
 					(item.iso ? iso_items[i - god_count].installed : god_pkgs[i].installed) ? "  Installed" : "");
-			rect(gx, y, gw, ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
+			rect(gx, y, gw, ROW - 1, on ? sel_fill(SEL_INSTALL, accent_dark()) : COLOR_ROW_BG);
 			rect(gx, y + ROW - 1, gw, 1, theme.row_line);
 			icon_draw(at >= 0 ? ICON_CHECK : item.iso ? ICON_DISC : ICON_ALBUMS, gx + 22, y + (ROW - 27) / 2, 27, 27, ink);
 			const int32_t vw = font_width_scaled(FONT_SMALL, 0.93f, value);
@@ -9183,7 +9338,7 @@ static void draw_play_window(int32_t gx, int32_t gy, int32_t gw, int32_t gh)
 			const int32_t y = gy + TITLE + i * ROW;
 			const bool on = i == play_pick;
 			const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
-			rect(gx, y, gw, ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
+			rect(gx, y, gw, ROW - 1, on ? sel_fill(SEL_PLAY, accent_dark()) : COLOR_ROW_BG);
 			rect(gx, y + ROW - 1, gw, 1, theme.row_line);
 			icon_draw(ICON_CONTROLLER, gx + 22, y + (ROW - 27) / 2, 27, 27, ink);
 			txt_scaled(gx + 22 + 40, y + 32, FONT_MEDIUM, 0.93f, ink, mini_names[i]);
@@ -9504,7 +9659,7 @@ static void draw_flyout_rows(const FlyItem *items, int first, int shown, int cho
 		const int32_t row = y + n * FLYOUT_ROW;
 		const bool on = i == chosen;
 		const uint32_t ink = on ? 0xFFFFFFFF : theme.row_text;
-		rect(x0, row, w, FLYOUT_ROW - 1, on ? accent_dark() : COLOR_ROW_BG);
+		rect(x0, row, w, FLYOUT_ROW - 1, on ? sel_fill(SEL_FLYOUT, accent_dark()) : COLOR_ROW_BG);
 		rect(x0, row + FLYOUT_ROW - 1, w, 1, theme.row_line);
 		int32_t tx = x0 + PAD;
 		if (items[i].swatch) {
@@ -10517,6 +10672,7 @@ settings_sub_step();
 		const bool a = pad->buttons & INPUT_GAMEPAD_A;
 		bool a_pressed = a && !a_was;
 		a_was = a;
+		row_flash_frame(a_pressed);
 
 		apps_tick(message, sizeof message);
 		vid_tick();
@@ -10789,10 +10945,10 @@ fly_sel = 2;
 	fly_sel = 1;
 } else if (flyout == 23) {
 	flyout = 5;
-	fly_sel = 5;
+	fly_sel = reboot_row() + 1u;
 } else if (flyout == 19) {
 	flyout = 5;
-	fly_sel = 4;
+	fly_sel = reboot_row();
 					} else if (flyout == 18) {
 	flyout = 1;
 	fly_sel = 2;
@@ -10847,9 +11003,9 @@ fly_sel = 2;
 					else
 						guard_keep();
 					sfx_play(SFX_SELECT);
-				} else if (a_pressed && ((flyout == 5 && (fly_sel <= 1 || fly_sel >= 4)) || (flyout == 4 && fly_sel == 0)) &&
+				} else if (a_pressed && ((flyout == 5 && (fly_sel <= 1 || fly_sel == reboot_row() || fly_sel == reboot_row() + 1u)) || (flyout == 4 && fly_sel == 0)) &&
 					guard_blocks(flyout == 4 || fly_sel == 0 ? GUARD_RESTART : fly_sel == 1 ? GUARD_STOCK :
-						fly_sel == 4 ? GUARD_REBOOT : GUARD_POWEROFF)) {
+						fly_sel == reboot_row() ? GUARD_REBOOT : GUARD_POWEROFF)) {
 					// Asked about first.
 				} else if (a_pressed && flyout == 15 && fly_sel == 0 && guard_blocks(GUARD_DELETE)) {
 					// The same.
@@ -10918,7 +11074,7 @@ fly_sel = 0;
 						ctest_hold = 0.0f;
 						ctest_b_since_ms = 0;
 						sfx_play(SFX_OPEN);
-					} else if (a_pressed && flyout == 5 && fly_sel == 5) {
+					} else if (a_pressed && flyout == 5 && fly_sel == reboot_row() + 1u) {
 	// Asks first: a menu over the page, on Cancel.
 	flyout = 23;
 	fly_sel = 1;
@@ -10930,8 +11086,8 @@ fly_sel = 0;
 		sfx_play(SFX_BACK);
 	}
 	flyout = 5;
-	fly_sel = 5;
-} else if (a_pressed && flyout == 5 && fly_sel == 4) {
+	fly_sel = reboot_row() + 1u;
+} else if (a_pressed && flyout == 5 && fly_sel == reboot_row()) {
 						// Asks first: a menu over the page, on Cancel.
 						flyout = 19;
 						fly_sel = 1;
@@ -10940,10 +11096,10 @@ fly_sel = 0;
 						if (fly_sel == 0) {
 shutdown_begin(1);
 flyout = 5;
-fly_sel = 4;
+fly_sel = reboot_row();
 } else {
 							flyout = 5;
-							fly_sel = 4;
+							fly_sel = reboot_row();
 							sfx_play(SFX_BACK);
 						}
 					} else if (a_pressed && flyout == 1 && bt_sub && fly_sel == 1) {
@@ -11379,6 +11535,7 @@ fly_sel = 1;
 		const float eased = bezier_ease(pan_t, 0.1f, 0.9f, 0.2f, 1.0f);
 		if (pan_t >= 1.0f)
 			tab_from = tab;
+		cover_frame++;
 		for (uint32_t i = 0; i < game_count; i++)
 			if (cover_state[i] == 1 && cover_fade[i] < 1.0f)
 				cover_fade[i] = cover_fade[i] + 0.06f > 1.0f ? 1.0f : cover_fade[i] + 0.06f;
