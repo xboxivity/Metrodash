@@ -166,6 +166,46 @@ int main(void)
 	// 8 and 9: the way the Emerald dashboard starts an XBLA package: XamContentOpenFile (XAM ordinal 0x269) mounts the package by its
 	// path as a drive, user FE, flags 0x4000003, and XLaunchNewImage (XamLoaderLaunchTitle) starts "xbla:\default.xex" from it. 9
 	// mounts the update the same way as well.
+	// 12: how an original Xbox game is started, as Aurora does it: XAM ordinal 0x257 takes the package's path and the name of the program in
+	// it. It mounts the package as the drive XSYSLAUNCH, like XamContentOpenFile, and calls XamLoaderLaunchTitleEx with the name and
+	// that drive; for a .xbe the system itself starts the emulator and gives it the launch data. It returns only if that failed.
+	if (way == 12) {
+		HANDLE xam = 0;
+		void *launch_package = NULL;
+		if (XexGetModuleHandle("xam.xex", &xam) == 0 && NT_SUCCESS(XexGetProcedureAddress(xam, 0x257, &launch_package)) && launch_package) {
+			char path[200];
+			snprintf(path, sizeof path, "\\Device\\Harddisk0\\Partition1\\Content\\0000000000000000\\%08X\\%08X\\%s", (unsigned)request.title_id,
+				(unsigned)request.content_type, request.file);
+			xsdk_log_write("stub: XAM ordinal 0x257 of %s, default.xbe", path);
+			const uint32_t result = ((uint32_t (*)(const char *, const char *))launch_package)(path, "default.xbe");
+			xsdk_log_write("stub: XAM ordinal 0x257 returned 0x%08X", (unsigned)result);
+		} else {
+			xsdk_log_write("stub: XAM ordinal 0x257 not found");
+		}
+		return 1;
+	}
+	// 13: a .xbe in an ordinary folder (the file explorer's "start with the emulator"), as Aurora starts a file: the hard disk is
+	// linked as the drive Hdd1: (this launcher has no such link), the .xbe's name is given as launch data (four zero bytes and the
+	// name in 0x2C bytes), and the path "Hdd1:\folder\name.xbe" is started; for a .xbe the system starts the emulator itself.
+	// Found by watching Aurora and by trying: XAM ordinal 0x257, which starts an installed package, refuses a folder or a file.
+	if (way == 13) {
+		request.folder[sizeof request.folder - 1] = 0;
+		const char *const tail = request.folder + (strlen(request.folder) > 29 ? 29 : strlen(request.folder));
+		const ANSI_STRING link = { 9, 10, "\\??\\Hdd1:" };
+		const ANSI_STRING target = { 28, 29, "\\Device\\Harddisk0\\Partition1" };
+		(void)ObDeleteSymbolicLink(&link);
+		xsdk_log_write("stub: linking \\??\\Hdd1: returned 0x%08X", (unsigned)ObCreateSymbolicLink(&link, &target));
+		uint8_t record[0x34];
+		memset(record, 0, sizeof record);
+		strncpy((char *)record + 4, request.file, 0x2B);
+		xsdk_log_write("stub: XamLoaderSetLaunchData returned 0x%08X", (unsigned)XamLoaderSetLaunchData(record, sizeof record));
+		char path[sizeof request.folder + 64];
+		snprintf(path, sizeof path, "Hdd1:\\%s\\%s", tail, request.file);
+		xsdk_log_write("stub: XamLoaderLaunchTitle of %s", path);
+		XamLoaderLaunchTitle(path, 0);
+		xsdk_log_write("stub: XamLoaderLaunchTitle returned");
+		return 1;
+	}
 	if (way == 8 || way == 9) {
 		HANDLE xam = 0;
 		void *open_file = NULL;

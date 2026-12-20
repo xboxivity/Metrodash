@@ -1555,6 +1555,27 @@ static bool apply_selection(Torrent *t, const char *select)
 }
 
 static const char NOTHING_WANTED[] = "Nothing to download: every file is left out, or too big for this drive";
+// The screen shows this text itself (tr_status_text in apps_ui.h): change it there too.
+static const char NOTHING_TICKED[] = "No files selected";
+
+// A torrent with no file wanted: kept as it is and idle (nothing is fetched, written or passed on) until files are ticked. If
+// the files were left out because the drive can't hold them, that is told as a failure instead.
+static void hold_unwanted(Torrent *t)
+{
+	if (t->left_out) {
+		fail_torrent(t, NOTHING_WANTED);
+		return;
+	}
+	say("torrent: %s kept with no file ticked", t->name);
+	drop_all_peers(t);
+	drop_pieces(t);
+	close_files(t);
+	for (int j = 0; j < t->tracker_count; j++)
+		close_tracker(&t->trackers[j]);
+	t->paused = true;
+	t->state = TORRENT_PAUSED;
+	snprintf(t->message, sizeof t->message, "%s", NOTHING_TICKED);
+}
 
 static bool any_file_there(const Torrent *t)
 {
@@ -1619,7 +1640,7 @@ static void ready(Torrent *t)
 		return;
 	}
 	if (!t->want_count) {
-		fail_torrent(t, NOTHING_WANTED);
+		hold_unwanted(t);
 		return;
 	}
 	if (t->want_had == t->want_count) {
@@ -1696,7 +1717,7 @@ static void add_torrent(const uint8_t *data, size_t len, const char *dir, const 
 	say("torrent: added %s, %llu of %llu bytes wanted in %d files, %d trackers, to %s", t->name,
 		(unsigned long long)t->wanted_size, (unsigned long long)t->size, t->file_count, t->tracker_count, t->dir);
 	if (!some)
-		fail_torrent(t, NOTHING_WANTED);
+		hold_unwanted(t);
 	else if (any_file_there(t))
 		start_check(t);
 	else
@@ -2299,7 +2320,7 @@ static void metadata_whole(Torrent *t)
 		// The files are shown before anything is fetched.
 		t->state = TORRENT_CHOOSING;
 	} else if (!some) {
-		fail_torrent(t, NOTHING_WANTED);
+		hold_unwanted(t);
 	} else if (any_file_there(t)) {
 		start_check(t);
 	} else {
@@ -3454,7 +3475,7 @@ static void select_files(Torrent *t, const char *select, const char *remove)
 	for (int j = 0; j < t->tracker_count; j++)
 		t->trackers[j].next_ms = E.now;
 	if (!apply_selection(t, select)) {
-		fail_torrent(t, NOTHING_WANTED);
+		hold_unwanted(t);
 	} else if (!drive_there(t->dir)) {
 		t->state = TORRENT_FAILED;
 		snprintf(t->message, sizeof t->message, "%s", NO_DRIVE);
@@ -3651,7 +3672,15 @@ static void publish(void)
 		if (t->want_had < t->want_count && o->size && o->done >= o->size)
 			o->done = o->size - 1;
 		o->left_out = t->left_out;
-	o->split = t->split;
+		if (t->info && t->wanted && !t->choose) {
+			o->none_selected = true;
+			for (int f = 0; f < t->file_count; f++)
+				if (t->wanted[f]) {
+					o->none_selected = false;
+					break;
+				}
+		}
+		o->split = t->split;
 		o->uploaded = t->uploaded;
 		o->down_rate = t->down_rate;
 		o->up_rate = t->up_rate;
@@ -4120,10 +4149,6 @@ bool torrent_add(const uint8_t *data, size_t len, const char *dir, const char *s
 	TorrentPreview look;
 	if (!torrent_look(data, len, &look, message, message_bytes) || !room_for(look.hash, message, message_bytes))
 		return false;
-	if (select && !strchr(select, '1')) {
-		snprintf(message, message_bytes, "No file is ticked");
-		return false;
-	}
 	if (!add_note(NOTE_ADD, data, len, dir, select, false)) {
 		snprintf(message, message_bytes, "Out of memory");
 		return false;

@@ -20,6 +20,8 @@ typedef struct {
 	uint32_t title_id;
 	uint32_t padding2;
 	uint64_t package_bytes;
+	// For the launch of a .xbe from a folder (way 13): the folder's kernel device path; file holds the .xbe's name.
+	char folder[200];
 } LaunchRequest;
 
 #endif

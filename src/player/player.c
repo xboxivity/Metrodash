@@ -1151,6 +1151,10 @@ typedef struct {
 	float *out[CHANNELS];
 	int room;
 	uint32_t run;
+	// Sound of more than two channels played on two: its sum can go past full volume, which the limiter holds back. duck is how
+	// much it is turned down now (0 to 1), kept from one frame to the next.
+	bool limit;
+	float duck;
 } Converter;
 
 static void converter_free(Converter *v)
@@ -1190,8 +1194,13 @@ static bool convert(Player *p, Converter *v, const AVFrame *frame, double base)
 		const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO, surround = AV_CHANNEL_LAYOUT_5POINT1_BACK;
 		const bool made = swr_alloc_set_opts2(&v->swr, v->channels == 6 ? &surround : &stereo, AV_SAMPLE_FMT_FLTP, RATE,
 							  &in, frame->format, frame->sample_rate, 0, NULL) >= 0 &&
-			// Mixing channels together never goes past full volume.
-			av_opt_set_double(v->swr, "rematrix_maxval", 1.0, 0) >= 0 && swr_init(v->swr) >= 0;
+			// Mixed down to two channels, the voices (the centre) stay as loud as in a stereo mix: the centre goes in at full volume, not
+			// at 0.71, and the mix is not scaled down to stay under full volume (that made voices quiet). The limiter below holds back
+			// the peaks that go over.
+			av_opt_set_double(v->swr, "center_mix_level", 1.0, 0) >= 0 && av_opt_set_double(v->swr, "surround_mix_level", 0.707, 0) >= 0 &&
+			av_opt_set_double(v->swr, "lfe_mix_level", 0.0, 0) >= 0 && av_opt_set_double(v->swr, "rematrix_maxval", 1000.0, 0) >= 0 &&
+			swr_init(v->swr) >= 0;
+		v->limit = v->channels == 2 && in.nb_channels > 2;
 		av_channel_layout_uninit(&in);
 		if (!made || av_channel_layout_copy(&v->layout, &frame->ch_layout) < 0) {
 			swr_free(&v->swr);
@@ -1219,6 +1228,20 @@ static bool convert(Player *p, Converter *v, const AVFrame *frame, double base)
 		frame ? frame->nb_samples : 0);
 	if (count <= 0)
 		return true;
+	if (v->limit) {
+		// Turned down at once as far as a peak needs, and let back up slowly (about 40 ms at 48 kHz).
+		float duck = v->duck;
+		for (int i = 0; i < count; i++) {
+			const float left = v->out[0][i], right = v->out[1][i];
+			const float a = left < 0 ? -left : left, b = right < 0 ? -right : right;
+			const float peak = a > b ? a : b;
+			const float need = peak > 1.0f ? 1.0f - 1.0f / peak : 0.0f;
+			duck = need > duck ? need : duck - duck * 0.0005f;
+			v->out[0][i] = left * (1.0f - duck);
+			v->out[1][i] = right * (1.0f - duck);
+		}
+		v->duck = duck;
+	}
 	const bool timed = frame && frame->best_effort_timestamp != AV_NOPTS_VALUE;
 	const double time = timed ? (double)frame->best_effort_timestamp * base - p->zero - (double)held / RATE : 0;
 	return ring_place(p, v->run, v->out, count, timed, time);

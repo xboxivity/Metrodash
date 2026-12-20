@@ -121,6 +121,8 @@ typedef struct {
 	// A game installed as a folder with a default.xex: its path, and no package.
 	char path[200];
 	bool folder;
+	// A program put on the grid from the file explorer (a game kept in a folder is the other kind): taking its tile off keeps the files.
+	bool shortcut;
 	// Which disc of how many a package of a game of several is; 0 and 0 for the rest.
 	uint8_t disc, discs;
 } Game;
@@ -271,6 +273,223 @@ static void scan_folder_games(const char *root)
 	closedir(dir);
 }
 
+// ---- programs the user put on the grid from the file explorer: game:\shortcuts.txt, a path to a line (an .xex, or an original Xbox
+// .xbe on the hard disk). They are tiles like a game kept in a folder, and deleting one only takes it off the grid.
+#define SHORTCUTS_FILE "game:/shortcuts.txt"
+enum { SHORTCUTS_MAX_BYTES = 64 * 1024 };
+
+static bool path_ends(const char *path, const char *ending)
+{
+	const size_t length = strlen(path), tail = strlen(ending);
+	return length >= tail && strcasecmp(path + length - tail, ending) == 0;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+// The title ID, and the title's name if name isn't NULL, in an original Xbox program's header: its base address is at 0x104, its
+// certificate's address at 0x118, and in the certificate the ID is at 8 and the name (40 UTF-16 letters) at 0x0C.
+static bool xbe_header_info(const uint8_t *head, size_t got, uint32_t *title_id, char *name, size_t name_bytes)
+{
+	if (got < 0x200 || memcmp(head, "XBEH", 4) != 0)
+		return false;
+	const uint32_t base = le32(head + 0x104), cert = le32(head + 0x118);
+	if (cert < base || cert - base > got - 0x5C)
+		return false;
+	const uint8_t *const at = head + (cert - base);
+	*title_id = le32(at + 8);
+	if (name && name_bytes) {
+		size_t n = 0;
+		for (size_t i = 0; i < 40 && n + 1 < name_bytes; i++) {
+			const uint32_t c = (uint32_t)at[0x0C + i * 2] | (uint32_t)at[0x0D + i * 2] << 8;
+			if (!c)
+				break;
+			name[n++] = c < 0x80 && c >= 0x20 ? (char)c : '?';
+		}
+		name[n] = 0;
+	}
+	return true;
+}
+
+static bool xbe_file_info(const char *path, uint32_t *title_id, char *name, size_t name_bytes)
+{
+	const int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return false;
+	static uint8_t head[0x1000];
+	const ssize_t got = read(fd, head, sizeof head);
+	close(fd);
+	return got > 0 && xbe_header_info(head, (size_t)got, title_id, name, name_bytes);
+}
+
+// A name for a program with none of its own: the folder it is in for a default.xex or default.xbe, else the file's.
+static void shortcut_name(const char *path, char *out, size_t out_bytes)
+{
+	char copy[200];
+	snprintf(copy, sizeof copy, "%s", path);
+	char *file = strrchr(copy, '/');
+	if (!file) {
+		snprintf(out, out_bytes, "%.*s", (int)out_bytes - 1, copy);
+		return;
+	}
+	*file++ = 0;
+	if (strcasecmp(file, "default.xex") == 0 || strcasecmp(file, "default.xbe") == 0) {
+		const char *const folder = strrchr(copy, '/');
+		snprintf(out, out_bytes, "%.*s", (int)out_bytes - 1, folder ? folder + 1 : copy);
+		return;
+	}
+	char *const dot = strrchr(file, '.');
+	if (dot)
+		*dot = 0;
+	snprintf(out, out_bytes, "%.*s", (int)out_bytes - 1, file);
+}
+
+static void scan_shortcuts(void)
+{
+	const int fd = open(SHORTCUTS_FILE, O_RDONLY);
+	if (fd < 0)
+		return;
+	char *const text = malloc(SHORTCUTS_MAX_BYTES + 1);
+	const ssize_t got = text ? read(fd, text, SHORTCUTS_MAX_BYTES) : -1;
+	close(fd);
+	if (got <= 0) {
+		free(text);
+		return;
+	}
+	text[got] = 0;
+	char *line = text;
+	while (*line && (*scan_total) < HIDDEN_TILE) {
+		const size_t length = strcspn(line, "\r\n");
+		char *const next = line + length + strspn(line + length, "\r\n");
+		line[length] = 0;
+		bool listed = false;
+		for (uint32_t i = 0; i < (*scan_total) && !listed; i++)
+			listed = strcmp(scan_list[i].path, line) == 0;
+		struct stat info;
+		if (length >= 6 && length < sizeof games[0].path && !listed && stat(line, &info) == 0 && S_ISREG(info.st_mode)) {
+			uint32_t id = 0;
+			char title[NAME_BYTES] = "";
+			if (path_ends(line, ".xbe"))
+				(void)xbe_file_info(line, &id, title, sizeof title);
+			else
+				id = xex_title_id(line);
+			Game *const game = &scan_list[(*scan_total)];
+			memset(game, 0, sizeof *game);
+			game->folder = true;
+			game->shortcut = true;
+			snprintf(game->path, sizeof game->path, "%s", line);
+			if (!id) {
+				// A program with no ID has a made-up one in the homebrew's range, from its path.
+				uint32_t sum = 2166136261u;
+				for (const char *p = line; *p; p++)
+					sum = (sum ^ (uint8_t)*p) * 16777619u;
+				id = 0xC0DE0000u | (sum & 0xFFFF);
+			}
+			game->title_id = id;
+			if (title[0])
+				snprintf(game->name, sizeof game->name, "%.*s", (int)sizeof game->name - 1, title);
+			else
+				shortcut_name(line, game->name, sizeof game->name);
+			xsdk_log_write("scan: %08X %s (shortcut %s)", (unsigned)id, game->name, line);
+			(*scan_total)++;
+		}
+		line = next;
+	}
+	free(text);
+}
+
+static void games_forget(void);
+
+// Puts a program on the grid; NULL if it did, else what to tell the user.
+static const char *shortcut_add(const char *path)
+{
+	const size_t length = strlen(path);
+	if (length < 6 || length >= sizeof games[0].path)
+		return "The path is too long.";
+	if (!path_ends(path, ".xex") && !path_ends(path, ".xbe"))
+		return "It isn't a program.";
+	if (path_ends(path, ".xbe") && strncmp(path, "hdd:/", 5) != 0)
+		return "An original Xbox program has to be on the hard disk.";
+	char *const text = malloc(SHORTCUTS_MAX_BYTES + 1);
+	if (!text)
+		return "Out of memory.";
+	size_t have = 0;
+	const int fd = open(SHORTCUTS_FILE, O_RDONLY);
+	if (fd >= 0) {
+		const ssize_t got = read(fd, text, SHORTCUTS_MAX_BYTES);
+		have = got > 0 ? (size_t)got : 0;
+		close(fd);
+	}
+	text[have] = 0;
+	for (const char *line = text; *line;) {
+		const size_t n = strcspn(line, "\r\n");
+		if (n == length && strncmp(line, path, n) == 0) {
+			free(text);
+			return "It is on the dashboard already.";
+		}
+		line += n + strspn(line + n, "\r\n");
+	}
+	const char *answer = NULL;
+	const int out = open(SHORTCUTS_FILE, O_WRONLY | O_CREAT | O_APPEND, 0666);
+	if (out < 0 || have + length + 2 > SHORTCUTS_MAX_BYTES) {
+		answer = "It couldn't be saved.";
+	} else {
+		// On a line of its own, whether or not the file ended with one.
+		char line[220];
+		const int n = snprintf(line, sizeof line, "%s%s\n", have && text[have - 1] != '\n' ? "\n" : "", path);
+		if (write(out, line, (size_t)n) != n)
+			answer = "It couldn't be saved.";
+	}
+	if (out >= 0)
+		close(out);
+	free(text);
+	if (!answer)
+		games_forget();
+	return answer;
+}
+
+// Takes a program off the grid: its line goes, the files stay.
+static void shortcut_remove(const char *path)
+{
+	char *const text = malloc(SHORTCUTS_MAX_BYTES + 1);
+	if (!text)
+		return;
+	const int fd = open(SHORTCUTS_FILE, O_RDONLY);
+	const ssize_t got = fd >= 0 ? read(fd, text, SHORTCUTS_MAX_BYTES) : -1;
+	if (fd >= 0)
+		close(fd);
+	if (got <= 0) {
+		free(text);
+		return;
+	}
+	text[got] = 0;
+	char *const kept = malloc((size_t)got + 2);
+	if (!kept) {
+		free(text);
+		return;
+	}
+	size_t keep = 0;
+	const size_t length = strlen(path);
+	for (const char *line = text; *line;) {
+		const size_t n = strcspn(line, "\r\n");
+		if (!(n == length && strncmp(line, path, n) == 0) && n) {
+			memcpy(kept + keep, line, n);
+			keep += n;
+			kept[keep++] = '\n';
+		}
+		line += n + strspn(line + n, "\r\n");
+	}
+	const int out = open(SHORTCUTS_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (out >= 0) {
+		(void)write(out, kept, keep);
+		close(out);
+	}
+	free(kept);
+	free(text);
+}
+
 static void boot_log(const char *format, ...);
 
 // Milliseconds on the monotonic clock, for timing the scan.
@@ -414,6 +633,7 @@ static void scan(void)
 		scan_folder_games(game_folders[i]);
 		boot_log("scan: %s took %u ms", game_folders[i], scan_ms() - mark);
 	}
+	scan_shortcuts();
 	apply_names(scan_list, (*scan_total), NULL);
 	// A stable order: by name.
 	sort_games(scan_list, (*scan_total));
@@ -679,6 +899,50 @@ static void play_collect(bool discard)
 
 static void write_startup_count(int count);
 
+// Everything for starting an original Xbox program, a .xbe on the hard disk, with the emulator (stub.c, way 13): its title ID from
+// its header, the launcher for it, and the request that names the folder. false, with the reason in message, if it can't.
+static bool xbe_prepare(const char *full, LaunchRequest *request, char *stub, size_t stub_bytes, char *message, size_t message_bytes)
+{
+	const char *const slash = strrchr(full, '/');
+	if (strncmp(full, "hdd:/", 5) != 0 || !slash || slash < full + 5) {
+		snprintf(message, message_bytes, "Only on the console's hard disk.");
+		return false;
+	}
+	const char *const name = slash + 1;
+	const size_t folder_chars = (size_t)(slash - (full + 5));
+	memset(request, 0, sizeof *request);
+	if (strlen(name) >= sizeof request->file || 30 + folder_chars >= sizeof request->folder) {
+		snprintf(message, message_bytes, "The name is too long.");
+		return false;
+	}
+	uint32_t title_id = 0;
+	if (!xbe_file_info(full, &title_id, NULL, 0) || !title_id) {
+		snprintf(message, message_bytes, "It isn't an original Xbox program.");
+		return false;
+	}
+	(void)mkdir("game:/stubs", 0777);
+	logging_for_launchers();
+	snprintf(stub, stub_bytes, "game:\\stubs\\stub_%08X.xex", (unsigned)title_id);
+	if (!make_stub(stub, title_id, 0, 0, 0)) {
+		snprintf(message, message_bytes, "Can't make the launcher.");
+		return false;
+	}
+	request->magic = REQUEST_MAGIC;
+	request->content_type = 0x00005000;
+	request->variant = 13;
+	request->title_id = title_id;
+	strcpy(request->file, name);
+	// hdd:/a/b/ is \Device\Harddisk0\Partition1\a\b
+	int length = snprintf(request->folder, sizeof request->folder, "\\Device\\Harddisk0\\Partition1\\%.*s", (int)folder_chars, full + 5);
+	for (char *c = request->folder; *c; c++)
+		if (*c == '/')
+			*c = '\\';
+	while (length > 0 && request->folder[length - 1] == '\\')
+		request->folder[--length] = 0;
+	xsdk_log_write("files: .xbe %s, title %08X, folder %s", full, (unsigned)title_id, request->folder);
+	return true;
+}
+
 // Returns only on failure, with the reason in message.
 static void launch(const Game *game, char *message, size_t message_bytes)
 {
@@ -691,6 +955,17 @@ static void launch(const Game *game, char *message, size_t message_bytes)
 		save_last_played(game->title_id);
 		play_note_launch(game->title_id);
 		xsdk_log_write("launch: starting %s", game->path);
+		if (path_ends(game->path, ".xbe")) {
+			LaunchRequest request;
+			char stub[48];
+			if (xbe_prepare(game->path, &request, stub, sizeof stub, message, message_bytes)) {
+				const int rc = xsdk_launch(stub, &request, sizeof request);
+				xsdk_log_write("launch: xsdk_launch of %s returned %d, errno %d", stub, rc, errno);
+				snprintf(message, message_bytes, "Launch failed: errno %d", errno);
+			}
+			(void)unlink("game:/playing.txt");
+			return;
+		}
 		const int rc = xsdk_launch(game->path, NULL, 0);
 		xsdk_log_write("launch: xsdk_launch returned %d, errno %d", rc, errno);
 		snprintf(message, message_bytes, "Launch failed: errno %d", errno);
@@ -708,10 +983,15 @@ static void launch(const Game *game, char *message, size_t message_bytes)
 	{
 		FILE *const way = fopen("game:/launch_variant.txt", "r");
 		if (way) {
-			if (fscanf(way, "%u", &way_number) != 1 || way_number > 9)
+			if (fscanf(way, "%u", &way_number) != 1 || way_number > 12)
 				way_number = 0;
 			fclose(way);
 		}
+	}
+	// An original Xbox game is started the way Aurora does it (stub.c, way 12) unless another way is chosen
+	// in the file.
+	if (game->content_type == 0x00005000 && way_number == 0) {
+		way_number = 12;
 	}
 	uint32_t media_id = 0, version = 0, base_version = 0;
 	if (way_number == 4 || way_number == 5) {
@@ -730,6 +1010,7 @@ static void launch(const Game *game, char *message, size_t message_bytes)
 		xsdk_log_write("launch: identity from the package: media %08X, version %08X, base %08X", (unsigned)media_id,
 			(unsigned)version, (unsigned)base_version);
 	}
+	// An original Xbox game's launcher keeps the game's own ID: with none, XAM finds no package ("path not found").
 	if (!make_stub(stub, game->title_id, media_id, version, base_version)) {
 		snprintf(message, message_bytes, "Can't make the launcher for %08X", (unsigned)game->title_id);
 		return;
@@ -5323,7 +5604,7 @@ static void *size_main(void *argument)
 static void size_add_game(SizeJob *job, uint32_t index)
 {
 	const Game *const game = &games[index];
-	if (job->count + 2 > 8)
+	if (job->count + 2 > 8 || game->shortcut)
 		return;
 	if (game->folder) {
 		snprintf(job->path[job->count], sizeof job->path[0], "%s", game->path);
@@ -5449,7 +5730,7 @@ static void draw_details(uint32_t game)
 		[DETAIL_LAUNCH] = "Change launch art",
 		[DETAIL_HIDE] = is_hidden(game) ? "Show on the grid" : "Hide from the grid",
 		[DETAIL_MOVE] = is_app(game) ? "Move to games" : "Move to apps",
-		[DETAIL_DELETE] = "Delete from the console",
+		[DETAIL_DELETE] = games[game].shortcut ? "Remove from the dashboard" : "Delete from the console",
 	};
 	static const int action_icons[DETAIL_ROWS] = { [DETAIL_COVER] = ICON_IMAGE, [DETAIL_LAUNCH] = ICON_IMAGE, [DETAIL_HIDE] = ICON_HIDE,
 		[DETAIL_MOVE] = ICON_GRID, [DETAIL_DELETE] = ICON_TRASH, [DETAIL_UPDATE] = ICON_INSTALL };
@@ -5577,6 +5858,12 @@ static void delete_one(uint32_t index)
 {
 	const Game *const game = &games[index];
 	char path[420];
+	if (game->shortcut) {
+		// Only the tile: the program's files are the user's own, in a folder that may hold much else.
+		xsdk_log_write("delete: the tile of %s", game->path);
+		shortcut_remove(game->path);
+		return;
+	}
 	if (game->folder) {
 		// <root>/<name>/default.xex: the folder named after the game goes.
 		snprintf(path, sizeof path, "%s", game->path);
@@ -6864,6 +7151,8 @@ typedef struct {
 	// What the image says it is, once looked at: the title and media IDs, and whether its package is on the hard drive already.
 	uint32_t title_id, media_id;
 	bool known, installed;
+	// An original Xbox disc image (it has a default.xbe).
+	bool og;
 	// The image is inside a zip: which of the zip's images it is. bytes is then the image's size once unpacked.
 	bool zip;
 	int entry;
@@ -6924,7 +7213,7 @@ static bool name_has_disc(const char *name)
 static void iso_display_name(const char *file, char *out, size_t out_bytes)
 {
 	const int disc = iso_disc_number(file);
-	snprintf(out, out_bytes, "%s", file);
+	snprintf(out, out_bytes, "%.*s", (int)out_bytes - 1, file);
 	for (char *p = out; *p; p++) {
 		if (p[0] == '.' && strncasecmp(p, ".iso", 4) == 0) {
 			*p = 0;
@@ -7377,6 +7666,7 @@ static void iso_inspect_item(IsoItem *item)
 		if (iso2god_inspect(&source, &probe, &title, &media, &data_bytes, &disc_number, &disc_count) == 0) {
 			item->known = true;
 			item->title_id = title;
+			item->og = probe.content_type == 0x5000;
 			item->media_id = media;
 			iso_name_from_title(item->name, sizeof item->name, title, disc_number, disc_count);
 			if (disc_count > 1 && disc_number > 0)
@@ -7520,6 +7810,8 @@ static void iso_install_begin(void)
 
 typedef struct {
 	bool iso;
+	// An original Xbox disc image.
+	bool og;
 	char path[560];
 	char name[48];
 	uint32_t title_id;
@@ -7554,6 +7846,7 @@ static bool inst_row_item(int row, QueueItem *out)
 	if (row >= god_count && row - god_count < iso_count) {
 		const IsoItem *const item = &iso_items[row - god_count];
 		out->iso = true;
+		out->og = item->og;
 		snprintf(out->path, sizeof out->path, "%s", item->path);
 		snprintf(out->name, sizeof out->name, "%s", item->name);
 		out->parts = item->parts;
@@ -7563,6 +7856,12 @@ static bool inst_row_item(int row, QueueItem *out)
 		return true;
 	}
 	return false;
+}
+
+// What the row is called in the list: the kind of file it is.
+static const char *inst_tag(const QueueItem *item)
+{
+	return item->zip ? archive_tag(item->path) : item->iso ? (item->og ? "OG XBOX" : "ISO") : item->update ? "UPDATE" : "GOD";
 }
 
 // A row's whole name: a disc image or a zip's by its file's name; a package, whose file is a number, by the game's.
@@ -8190,8 +8489,9 @@ fly_set(&out[0], "Reboot now", "", "Restarts the console. Anything open is close
 		char label[64];
 		char shown[40];
 		fit_name(games[detail_game].name, 28, shown, sizeof shown);
-		snprintf(label, sizeof label, "Delete %s", shown);
-		fly_set(&out[0], label, "", "Removes its files from the hard drive. This can't be undone.", 0, ICON_TRASH);
+		snprintf(label, sizeof label, games[detail_game].shortcut ? "Remove %s" : "Delete %s", shown);
+		fly_set(&out[0], label, "", games[detail_game].shortcut ? "Takes its tile off the grid. Its files stay." :
+			"Removes its files from the hard drive. This can't be undone.", 0, games[detail_game].shortcut ? ICON_REMOVE : ICON_TRASH);
 		fly_set(&out[1], "Keep it", "", "", 0, ICON_HOME);
 		return 2;
 	}
@@ -8228,9 +8528,9 @@ fly_set(&out[0], "Reboot now", "", "Restarts the console. Anything open is close
 			if (at == 0 && queue_running)
 				snprintf(value, sizeof value, "Installing%c", FLY_DOTS_MARK);
 			else if (at >= 0)
-				snprintf(value, sizeof value, "%s  Queued %d", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", queue_running ? at : at + 1);
+				snprintf(value, sizeof value, "%s  Queued %d", inst_tag(&item), queue_running ? at : at + 1);
 			else
-				snprintf(value, sizeof value, "%s%s  %s%s", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", extra, size,
+				snprintf(value, sizeof value, "%s%s  %s%s", inst_tag(&item), extra, size,
 					(item.iso ? iso_items[i - god_count].installed : god_pkgs[i].installed) ? "  Installed" : "");
 			fly_set(&out[i], item.name, value, "", 0, at >= 0 ? ICON_CHECK : item.iso ? ICON_DISC : ICON_ALBUMS);
 			static char whole[FLY_MAX][256];
@@ -9293,7 +9593,7 @@ static void draw_play_window(int32_t gx, int32_t gy, int32_t gw, int32_t gh)
 			else if (at >= 0)
 				snprintf(value, sizeof value, "Queued %d", queue_running ? at : at + 1);
 			else
-				snprintf(value, sizeof value, "%s  %s%s", item.zip ? archive_tag(item.path) : item.iso ? "ISO" : item.update ? "UPDATE" : "GOD", size,
+				snprintf(value, sizeof value, "%s  %s%s", inst_tag(&item), size,
 					(item.iso ? iso_items[i - god_count].installed : god_pkgs[i].installed) ? "  Installed" : "");
 			rect(gx, y, gw, ROW - 1, on ? sel_fill(SEL_INSTALL, accent_dark()) : COLOR_ROW_BG);
 			rect(gx, y + ROW - 1, gw, 1, theme.row_line);
@@ -9892,7 +10192,7 @@ static void draw_popup(void)
 		snprintf(title, sizeof title, "%s%.40s", length > 40 ? "..." : "", br_path + (length > 40 ? length - 40 : 0));
 	} else {
 		snprintf(title, sizeof title, "%s", popup_page == LIGHT_COLOUR_PAGE ? "Light colour" : popup_page == LIGHT_LEVEL_PAGE ? "Light brightness" : popup_page == SPEAKER_PAGE ? "Controller speaker" : popup_page == WARN_PAGE ? "A game is being installed" : popup_page == HIDE_PAGE ? games[hide_tile].name : popup_page == BUTTONS_PAGE ? "Button style" : popup_page == VOLUME_PAGE ? "Volume" : popup_page == 6 ? "Presets" : popup_page == 7 ? "Tile colour" :
-			popup_page == 8 ? "Background" : popup_page == 9 ? "Choose a game" : popup_page == 14 ? "Where to look" : popup_page == 11 ? "Autoinstaller" : popup_page == 23 ? "Turn off the console?" : popup_page == 20 ? "Turn Bluetooth off?" : popup_page == 19 ? "Reboot the console?" : popup_page == 18 ? "Bluetooth devices" : popup_page == 17 ? "Bluetooth dongle" : popup_page == 15 ? "Delete this game?" : "Choose a picture");
+			popup_page == 8 ? "Background" : popup_page == 9 ? "Choose a game" : popup_page == 14 ? "Where to look" : popup_page == 11 ? "Autoinstaller" : popup_page == 23 ? "Turn off the console?" : popup_page == 20 ? "Turn Bluetooth off?" : popup_page == 19 ? "Reboot the console?" : popup_page == 18 ? "Bluetooth devices" : popup_page == 17 ? "Bluetooth dongle" : popup_page == 15 ? (games[detail_game].shortcut ? "Remove this tile?" : "Delete this game?") : "Choose a picture");
 	}
 	if (popup_page == 18 && (!strcmp(bt_scan, "searching") || !strcmp(bt_scan, "naming"))) {
 		// While it searches: the title's dots go one, two, three and round again.
@@ -10439,7 +10739,8 @@ static void run(void)
 				bg_begin(launch_game);
 				sfx_play(SFX_LAUNCH);
 			} else if (what == GUARD_XEX) {
-				if (!apps_run(guard_path))
+				char why[96];
+				if (!apps_start(guard_path, why, sizeof why))
 					snprintf(message, sizeof message, "The program didn't start");
 			} else if (what == GUARD_REBOOT || what == GUARD_POWEROFF) {
 				shutdown_begin(what == GUARD_REBOOT ? 1 : 2);

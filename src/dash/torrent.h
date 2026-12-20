@@ -68,6 +68,8 @@ typedef struct {
 	char message[96];
 	// Big ISO and zip files of it are saved in pieces.
 	bool split;
+	// The details are known and no file is selected: it is kept and does nothing.
+	bool none_selected;
 } TorrentInfo;
 
 typedef struct {

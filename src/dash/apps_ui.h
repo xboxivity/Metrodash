@@ -21,11 +21,14 @@ enum { APPS_SHIFT = 300 };
 // How far the screen has come up, 0 to 1, on the same curve as the library and the settings pages.
 static Slide app_slide = { 0.0f, 0.0f, 0.0f, 1.0f };
 static float app_e;
+// The screen under a list of files coming up as the list goes out, as the screen itself comes up from the dashboard (apps_draw).
+static Slide under_slide = { 1.0f, 1.0f, 1.0f, 1.0f };
 
 static void apps_step(void)
 {
 	slide_step(&app_slide, app_screen != APP_NONE ? 1.0f : 0.0f);
 	app_e = app_slide.value;
+	slide_step(&under_slide, 1.0f);
 }
 
 typedef struct {
@@ -69,7 +72,9 @@ enum { DO_COPY, DO_CUT, DO_PASTE, DO_NEW_TAB, DO_RENAME, DO_NEW_FOLDER, DO_INSTA
 	// or download it after all.
 	DO_FILES_DELETE, DO_FILES_DESELECT, DO_FILES_SELECT,
 	// Looks at the files of a download on the drive again.
-	DO_RECHECK };
+	DO_RECHECK,
+	// Puts an .xex or .xbe on the dashboard's grid.
+	DO_ADD_TILE };
 enum { POP_LINES = 7, POP_OPTIONS = 12 };
 typedef struct {
 	int kind, what, count, sel, line_count;
@@ -155,6 +160,8 @@ static struct {
 	uint8_t hash[20];
 	TorrentFile *files;
 	char *ticked;
+	// Closing: it fades out first, and no button counts meanwhile.
+	bool closing;
 	PickNode *nodes;
 	// The rows in view: those in open folders, or while searching, what is found with the folders it is in.
 	int *view;
@@ -405,6 +412,24 @@ static void pick_free(void)
 	free(pick.marked);
 	free(pick.target);
 	memset(&pick, 0, sizeof pick);
+}
+
+// One clock for the whole closing, under_slide: the list of files goes out as it runs up (it is 1 - under_slide.value, in the
+// place of anim.pick_e) and the screen under comes in with it (apps_under_draw), so that the two move and fade together.
+static bool pick_closed(void)
+{
+	return pick.closing && under_slide.to == 1.0f && under_slide.clock >= 1.0f;
+}
+
+// Starts the closing; the frame that finds it done frees the lists (apps_draw).
+static void pick_dismiss(void)
+{
+	if (!pick.open)
+		return;
+	pick.closing = true;
+	// The clock starts: the next step runs it from 0 to 1 on the curve of the screen coming up from the dashboard.
+	under_slide.value = under_slide.from = under_slide.to = 0.0f;
+	under_slide.clock = 1.0f;
 }
 
 static void pick_close(void)
@@ -700,20 +725,17 @@ static void pick_saved(const TorrentInfo *t)
 
 static void pick_confirm(void)
 {
-	if (!strchr(pick.ticked, '1')) {
-		pop_info("Nothing is ticked", "Tick at least one file first.");
-		return;
-	}
+	// With nothing ticked the torrent is kept and stays idle: it fetches and writes nothing until files are ticked.
 	if (!pick.fresh) {
 		torrent_select(pick.hash, pick.ticked);
-		pick_close();
+		pick_dismiss();
 		return;
 	}
 	static char dir[TORRENT_DIR];
 	memcpy(dir, pick.dir, sizeof dir);
 	if (!tr_have_sent || !tr_add(tr_sent.data, tr_sent.len, false, pick.ticked, false, dir))
 		return;
-	pick_close();
+	pick_dismiss();
 	if (app_screen == APP_FILES)
 		pop_info("Torrents", "Added. It is in the Torrents screen.");
 }
@@ -955,21 +977,18 @@ static void tfw_apply(int what)
 				remove[f] = '1';
 		}
 	}
-	if (!strchr(select, '1')) {
-		pop_info("A download needs a file", "Keep at least one file. To get rid of all of them, remove the download.");
-	} else {
-		torrent_select_delete(pick.hash, select, what == DO_FILES_DELETE ? remove : NULL);
-		memcpy(pick.ticked, select, (size_t)pick.count + 1);
-		// What was had of them goes at once from the list; the thread's own count follows.
-		if (what == DO_FILES_DELETE)
-			for (int f = 0; f < pick.count; f++)
-				if (pick.target[f] == '1')
-					pick.done[f] = 0;
-		// Done with: the marks go, and with only the ticked ones shown, the ones just left out go from the list.
-		memset(pick.marked, '0', (size_t)pick.count);
-		if (pick.only)
-			pick_rows();
-	}
+	// With none left ticked the torrent stays in the list, idle (torrent.c, hold_unwanted).
+	torrent_select_delete(pick.hash, select, what == DO_FILES_DELETE ? remove : NULL);
+	memcpy(pick.ticked, select, (size_t)pick.count + 1);
+	// What was had of them goes at once from the list; the thread's own count follows.
+	if (what == DO_FILES_DELETE)
+		for (int f = 0; f < pick.count; f++)
+			if (pick.target[f] == '1')
+				pick.done[f] = 0;
+	// Done with: the marks go, and with only the ticked ones shown, the ones just left out go from the list.
+	memset(pick.marked, '0', (size_t)pick.count);
+	if (pick.only)
+		pick_rows();
 	free(select);
 	free(remove);
 }
@@ -1731,6 +1750,11 @@ static void fm_open_entry(void)
 		pop.what = ASK_RUN;
 		pop_line("%.90s", e->name);
 		pop_line("The dashboard closes; downloads stop until it is back.");
+	} else if (apps_ends(e->name, ".xbe")) {
+		pop_open(POP_ASK, "Start this original Xbox program?");
+		pop.what = ASK_RUN;
+		pop_line("%.90s", e->name);
+		pop_line("It runs in the emulator with the Xefu files. The dashboard closes.");
 	} else if (vid_is_video(e->name)) {
 		vid_open(t->path, e->name);
 	} else if (apps_ends(e->name, ".txt") || apps_ends(e->name, ".log") || apps_ends(e->name, ".ini") || apps_ends(e->name, ".json") ||
@@ -1767,6 +1791,8 @@ static void fm_menu(void)
 	if (e && !marked) {
 		if (e->folder)
 			o[pop.count++] = DO_NEW_TAB;
+		if (!e->folder && (apps_ends(e->name, ".xex") || apps_ends(e->name, ".xbe")))
+			o[pop.count++] = DO_ADD_TILE;
 		if (!e->folder && (apps_ends(e->name, ".iso") || apps_ends(e->name, ".iso.0") || apps_zip(e->name)))
 			o[pop.count++] = DO_INSTALL;
 		if (!e->folder && apps_zip(e->name))
@@ -1835,6 +1861,15 @@ static void fm_do(int what, int *result)
 		if (e)
 			(void)fm_install(e, result);
 		break;
+	case DO_ADD_TILE:
+		if (e) {
+			const char *const refused = shortcut_add(full);
+			if (refused)
+				pop_info("Not added", refused);
+			else
+				pop_info("Added", "It is on the grid the next time the dashboard starts (Settings, Rescan games, does that now).");
+		}
+		break;
 	case DO_DELETE: {
 		static int index[FM_ENTRIES];
 		const int n = fm_targets(index);
@@ -1882,7 +1917,7 @@ static const char *apps_option_name(int what)
 	static const char *const names[] = { "Copy", "Cut", "Paste", "Open in new tab", "Rename", "New folder", "Install game",
 		"Save torrents here", "Delete", "Properties", "Close tab", "Pause", "Resume", "Remove, keep the files",
 		"Remove and delete the files", "Show in the file explorer", "Extract here", "Choose files", "Search",
-		"Deselect and delete", "Deselect, keep the files", "Download it again", "Force recheck" };
+		"Deselect and delete", "Deselect, keep the files", "Download it again", "Force recheck", "Add to the dashboard" };
 	return names[what];
 }
 
@@ -2037,7 +2072,8 @@ static void tr_menu(void)
 	pop_open(POP_MENU, t->name);
 	const bool stopped = t->state == TORRENT_PAUSED || t->state == TORRENT_FAILED || t->state == TORRENT_FINISHED;
 	pop.options[pop.count++] = stopped ? DO_RESUME : DO_PAUSE;
-	if (t->size)
+	// Its size is that of the files selected: with none selected it is 0, and the files are still to be chosen.
+	if (t->size || t->none_selected)
 		pop.options[pop.count++] = DO_CHOOSE_FILES;
 	if (t->size && t->state != TORRENT_METADATA && t->state != TORRENT_CHOOSING && t->state != TORRENT_CHECKING)
 		pop.options[pop.count++] = DO_RECHECK;
@@ -2097,6 +2133,34 @@ static bool apps_run(const char *full)
 	return false;
 }
 
+// Starts an original Xbox program, a .xbe on the console's hard disk, with the emulator (xbe_prepare, main.c, and stub way 13).
+// Returns only if it didn't start; message says why.
+static bool apps_run_xbe(const char *full, char *message, size_t message_bytes)
+{
+	LaunchRequest request;
+	char stub[48];
+	if (!xbe_prepare(full, &request, stub, sizeof stub, message, message_bytes))
+		return false;
+	write_startup_count(0);
+	apps_shutdown();
+	sfx_close();
+	const int rc = xsdk_launch(stub, &request, sizeof request);
+	xsdk_log_write("files: starting %s returned %d, errno %d", stub, rc, errno);
+	if (sound_on)
+		(void)sfx_init();
+	apps_startup();
+	snprintf(message, message_bytes, "The launcher didn't start.");
+	return false;
+}
+// What the explorer's and the install guard's start of a file does: a .xbe goes to the emulator, a program starts as it is.
+static bool apps_start(const char *full, char *message, size_t message_bytes)
+{
+	if (apps_ends(full, ".xbe"))
+		return apps_run_xbe(full, message, message_bytes);
+	snprintf(message, message_bytes, "%s", full);
+	return apps_run(full);
+}
+
 static void apps_answer(int *result)
 {
 	(void)result;
@@ -2122,8 +2186,9 @@ static void apps_answer(int *result)
 			apps_leave();
 			return;
 		}
-		if (!apps_run(full))
-			pop_info("It didn't start", full);
+		char why[96];
+		if (!apps_start(full, why, sizeof why))
+			pop_info("It didn't start", why);
 	} else if (what == ASK_REMOVE || what == ASK_REMOVE_FILES) {
 		torrent_command(tr_hash, what == ASK_REMOVE ? TORRENT_REMOVE : TORRENT_DELETE);
 	} else if (what == ASK_SPLIT) {
@@ -2266,12 +2331,19 @@ static int apps_input(const INPUT_GAMEPAD *pad, bool up, bool down, bool left, b
 		return result;
 	}
 
+	// Fading out: no button counts.
+	if (pick.open && pick.closing)
+		return result;
+
 	if (pick.open && pick.window) {
 		// A download's files, in their window: the folders open and close, Y or A on a file has the options.
 		const int rows = pick.view_count;
 		const TorrentInfo *const t = tfw_torrent();
 		if (!t || (pressed & INPUT_GAMEPAD_B)) {
-			pick_close();
+			if (t)
+				pick_dismiss();
+			else
+				pick_close();
 			sfx_play(SFX_BACK);
 			return result;
 		}
@@ -2329,7 +2401,7 @@ static int apps_input(const INPUT_GAMEPAD *pad, bool up, bool down, bool left, b
 	if (pick.open) {
 		const int rows = pick.view_count;
 		if (pressed & INPUT_GAMEPAD_B) {
-			pick_close();
+			pick_dismiss();
 			sfx_play(SFX_BACK);
 		} else if (up && pick.sel > 0) {
 			pick.sel--;
@@ -2493,7 +2565,7 @@ static int apps_input(const INPUT_GAMEPAD *pad, bool up, bool down, bool left, b
 		} else if (tr_tab == 0 && tr_sel < tr_count) {
 			const TorrentInfo *const t = &tr_list[tr_sel];
 			memcpy(tr_hash, t->hash, 20);
-			if (a && t->state == TORRENT_CHOOSING) {
+			if (a && (t->state == TORRENT_CHOOSING || t->none_selected)) {
 				pick_saved(t);
 				sfx_play(SFX_OPEN);
 			} else if (a) {
@@ -2857,7 +2929,8 @@ static void tr_status_text(const TorrentInfo *t, char *out, size_t out_bytes)
 			snprintf(out, out_bytes, "%s/s from %d peers%s", rate, t->peers, left);
 		break;
 	case TORRENT_PAUSED:
-		snprintf(out, out_bytes, "Paused");
+		// A torrent kept with no file selected says so (torrent.c, hold_unwanted).
+		snprintf(out, out_bytes, "%s", t->none_selected ? "No files selected" : "Paused");
 		break;
 	case TORRENT_SEEDING:
 		snprintf(out, out_bytes, "Downloaded; sending %s/s to %d peers", rate, t->peers);
@@ -3049,7 +3122,12 @@ static void pick_draw(void)
 	enum { TOP = 134, ROW = 48, INDENT = 34, TORRENT_FILE_NAME = 256 };
 	const AppsColours k = apps_colours();
 	const int32_t left = MARGIN_X, width = (int32_t)screen_w - 2 * MARGIN_X;
-	anim.pick_e += (1.0f - anim.pick_e) * 0.25f;
+	if (pick.closing) {
+		// The first half of the clock.
+		const float gone = under_slide.value * 2.0f;
+		anim.pick_e = gone >= 1.0f ? 0.0f : 1.0f - gone;
+	} else
+		anim.pick_e += (1.0f - anim.pick_e) * 0.25f;
 	const float keep_alpha = g_alpha;
 	const int32_t keep_dy = g_dy;
 	g_alpha *= anim.pick_e;
@@ -3065,7 +3143,7 @@ static void pick_draw(void)
 		}
 	char size[32], line[120];
 	apps_size(bytes, size, sizeof size);
-	snprintf(line, sizeof line, "%d of %d ticked, %s", ticked, pick.count, size);
+	snprintf(line, sizeof line, "%d of %d selected, %s", ticked, pick.count, size);
 	apps_right(left + width - CLOCK_ROOM, 54, COLOR_TEXT, line);
 	if (pick.search[0]) {
 		snprintf(line, sizeof line, "Search: %.40s  (%d found)", pick.search, pick.view_count);
@@ -3141,7 +3219,7 @@ static void pick_draw(void)
 	g_alpha = keep_alpha;
 	g_dy = keep_dy;
 	const bool on_folder = pick.sel < pick.view_count && pick.nodes[pick.view[pick.sel]].file < 0;
-	const AppsHint hints[] = { { ICON_A, on_folder ? "Tick folder" : "Tick" }, { ICON_BACK, "All / none" }, { ICON_Y, "Search" },
+	const AppsHint hints[] = { { ICON_A, on_folder ? "Select folder" : "Select" }, { ICON_BACK, "All / none" }, { ICON_Y, "Search" },
 		{ ICON_X, pick.fresh ? "Download" : "Apply" }, { ICON_B, "Cancel" } };
 	apps_hints(hints, 5);
 }
@@ -3163,7 +3241,10 @@ static void tfw_draw(void)
 		const int n = torrent_file_done(pick.hash, pick.done, pick.count);
 		pick.done_known = n == pick.count;
 	}
-	anim.pick_e += (1.0f - anim.pick_e) * 0.35f;
+	if (pick.closing)
+		anim.pick_e = 1.0f - under_slide.value;
+	else
+		anim.pick_e += (1.0f - anim.pick_e) * 0.35f;
 	const float keep_alpha = g_alpha;
 	const int32_t keep_dy = g_dy;
 	g_alpha *= anim.pick_e;
@@ -3275,7 +3356,7 @@ static int apps_option_icon(int what)
 		{ DO_SAVE_HERE, ICON_SAVETO }, { DO_DELETE, ICON_TRASH }, { DO_PROPERTIES, ICON_INFO }, { DO_CLOSE_TAB, ICON_CLOSETAB },
 		{ DO_PAUSE, ICON_PAUSE }, { DO_RESUME, ICON_PLAY }, { DO_REMOVE, ICON_REMOVE }, { DO_REMOVE_FILES, ICON_TRASH },
 		{ DO_SHOW_FOLDER, ICON_FOLDER }, { DO_CHOOSE_FILES, ICON_CHECKLIST }, { DO_FILES_DELETE, ICON_TRASH },
-		{ DO_FILES_DESELECT, ICON_REMOVE }, { DO_FILES_SELECT, ICON_CHECK }, { DO_RECHECK, ICON_TICK } };
+		{ DO_FILES_DESELECT, ICON_REMOVE }, { DO_FILES_SELECT, ICON_CHECK }, { DO_RECHECK, ICON_TICK }, { DO_ADD_TILE, ICON_GRID } };
 	for (size_t i = 0; i < sizeof icons / sizeof icons[0]; i++)
 		if (icons[i].what == what)
 			return icons[i].icon;
@@ -3410,6 +3491,34 @@ static void pop_draw(void)
 
 // The screen in the dashboard's page's place: it comes up from below as the page goes up and out, the clock and the
 // footer's icons staying where they are.
+// The screen a list of files is over (the file explorer, the media list or the downloads), coming up while under_slide is.
+static void apps_under_draw(void)
+{
+	const float keep_alpha = g_alpha;
+	const int32_t keep_dy = g_dy;
+	// The second half of the clock: the list of files has gone by then, so the two never show at once.
+	float u = under_slide.value * 2.0f - 1.0f;
+	u = u < 0.0f ? 0.0f : u;
+	if (u <= 0.0f && under_slide.value < 1.0f) {
+		g_alpha = keep_alpha;
+		return;
+	}
+	if (u < 1.0f) {
+		const float shown = u * 1.3f - 0.15f;
+		g_alpha *= shown < 0.0f ? 0.0f : shown > 1.0f ? 1.0f : shown;
+		// From above: the list of files goes out downwards, and the screen under it comes down into its place.
+		g_dy -= (int32_t)((1.0f - u) * (float)APPS_SHIFT);
+	}
+	if (app_shown == APP_FILES)
+		fm_draw();
+	else if (app_shown == APP_MEDIA)
+		media_draw();
+	else
+		tr_draw();
+	g_alpha = keep_alpha;
+	g_dy = keep_dy;
+}
+
 static void apps_draw(void)
 {
 	if (app_e <= 0.0f)
@@ -3421,18 +3530,19 @@ static void apps_draw(void)
 	g_alpha = shown < 0.0f ? 0.0f : shown > 1.0f ? 1.0f : shown;
 	g_dx = 0;
 	g_dy = (int32_t)((1.0f - app_e) * (float)APPS_SHIFT);
+	// Faded out: the lists go, and the screen under shows from this frame on.
+	if (pick.open && pick_closed())
+		pick_close();
 	if (pick.open && pick.window) {
 		// The downloads stay under the window of its files.
 		tr_draw();
 		tfw_draw();
 	} else if (pick.open) {
+		if (pick.closing)
+			apps_under_draw();
 		pick_draw();
-	} else if (app_shown == APP_FILES) {
-		fm_draw();
-	} else if (app_shown == APP_MEDIA) {
-		media_draw();
 	} else {
-		tr_draw();
+		apps_under_draw();
 	}
 	g_dy = 0;
 	g_alpha = 1.0f;
